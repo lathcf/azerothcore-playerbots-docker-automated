@@ -38,9 +38,9 @@ this repo.
 - **Boosted progression rates** (XP, money, reputation, honor, rest) for relaxed solo/co-op
   play — every multiplier is `.env`-tunable (defaults: 3× XP, 2× money, 5× rep/honor).
 - **Scripted raid encounters for bots.** Beyond ordinary questing and 5-mans, the bots run
-  authored strategies for a growing list of hard raid mechanics — Sunwell Plateau (all six
-  bosses), AQ40 Twin Emperors, Ulduar Kologarn, ICC Lich King phase 3, Naxxramas Heigan, and
-  more — so a bot raid can actually clear fights that would otherwise wipe on the mechanics.
+  authored strategies for a growing list of hard raid mechanics — AQ40 (Twin Emperors,
+  Huhuran, C'Thun), BWL Wyrmguards and Nefarian, Naxx40, Ulduar Kologarn, ICC Lich King phase 3,
+  and more — so a bot raid can actually clear fights that would otherwise wipe on the mechanics.
   These ship as tracked fork patches applied automatically by `setup.sh`/`update.sh`.
 - Optional **AI bot chat** (`mod-playerbot-chatter`): bots hold natural conversations through a
   local Ollama LLM — both **reactive** (they reply when you whisper, `/say`, or talk in
@@ -1092,8 +1092,8 @@ star and support the original projects; they did the hard part.
   `setup.sh`) — era-authentic Vanilla/TBC talent trees for Individual Progression characters (and
   optionally bots), with the **`EraTalents`** client addon, a `patch-V.mpq` merge and its own core /
   IP / playerbots patches. See [Era talents](#era-talents-mod-era-talents).
-- **Scripted raid strategies** (`patches/0006`, `0007`, `0014`, `0016`, …) — authored bot
-  AI for hard raid encounters (Heigan, Kologarn, Lich King p3, Sunwell, AQ40 Twins), plus core
+- **Scripted raid strategies** (`patches/0006`, `0007`, `0016`, `0020`, `0022`, …) — authored bot
+  AI for hard raid encounters (Kologarn, Lich King p3, AQ40, BWL, Naxx40), plus core
   performance and correctness patches, applied onto the fork by `setup.sh`/`update.sh`.
 - **`lore-sidecar/`** — a Python sidecar that answers whispered factual questions from real game
   data.

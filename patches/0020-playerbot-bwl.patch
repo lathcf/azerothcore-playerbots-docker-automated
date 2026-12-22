@@ -1895,7 +1895,7 @@ index e0bf8a6..4d14ae3 100644
 +    }
  }
 diff --git a/modules/mod-playerbots/src/Ai/Raid/BWL/BWLHelpers.h b/modules/mod-playerbots/src/Ai/Raid/BWL/BWLHelpers.h
-index 13e4570..0dad23c 100644
+index ced9ce6..a75c79c 100644
 --- a/modules/mod-playerbots/src/Ai/Raid/BWL/BWLHelpers.h
 +++ b/modules/mod-playerbots/src/Ai/Raid/BWL/BWLHelpers.h
 @@ -9,6 +9,11 @@
@@ -1910,7 +1910,7 @@ index 13e4570..0dad23c 100644
  
  namespace BlackwingLairHelpers
  {
-@@ -80,6 +85,178 @@ namespace BlackwingLairHelpers
+@@ -83,6 +88,178 @@ namespace BlackwingLairHelpers
      Unit* FindCorruptedTotem(PlayerbotAI* botAI);
      bool IsBoneConstruct(Unit const* unit);
      bool HasBoneConstructAttacker(PlayerbotAI* botAI);
@@ -2090,10 +2090,10 @@ index 13e4570..0dad23c 100644
  
  #endif
 diff --git a/modules/mod-playerbots/src/Ai/Raid/BWL/BWLMultipliers.cpp b/modules/mod-playerbots/src/Ai/Raid/BWL/BWLMultipliers.cpp
-index 30630fa..42dc319 100644
+index 148be79..72f2bfd 100644
 --- a/modules/mod-playerbots/src/Ai/Raid/BWL/BWLMultipliers.cpp
 +++ b/modules/mod-playerbots/src/Ai/Raid/BWL/BWLMultipliers.cpp
-@@ -5,13 +5,21 @@
+@@ -5,14 +5,21 @@
   */
  
  #include "BWLMultipliers.h"
@@ -2103,7 +2103,7 @@ index 30630fa..42dc319 100644
  #include "ChooseTargetActions.h"
 +#include "DKActions.h"
 +#include "DruidBearActions.h"
-+#include "EncounterHelpers.h"
+ #include "EncounterHelpers.h"
 +#include "FollowActions.h"
  #include "GenericSpellActions.h"
  #include "HunterActions.h"
@@ -2114,8 +2114,8 @@ index 30630fa..42dc319 100644
 +#include "WarriorActions.h"
  
  using namespace BlackwingLairHelpers;
- 
-@@ -132,3 +140,244 @@ float NefarianCorruptedTotemMultiplier::GetValue(Action* action)
+ using namespace EncounterHelpers;
+@@ -153,3 +160,244 @@ float NefarianCorruptedTotemMultiplier::GetValue(Action* action)
      Unit* target = AI_VALUE(Unit*, "current target");
      return target && target->IsAlive() && IsCorruptedTotem(target) ? 0.0f : 1.0f;
  }
@@ -2361,10 +2361,10 @@ index 30630fa..42dc319 100644
 +    return 0.0f;
 +}
 diff --git a/modules/mod-playerbots/src/Ai/Raid/BWL/BWLMultipliers.h b/modules/mod-playerbots/src/Ai/Raid/BWL/BWLMultipliers.h
-index 1b563b2..81a1460 100644
+index 8f8acf9..338f02b 100644
 --- a/modules/mod-playerbots/src/Ai/Raid/BWL/BWLMultipliers.h
 +++ b/modules/mod-playerbots/src/Ai/Raid/BWL/BWLMultipliers.h
-@@ -49,4 +49,31 @@ public:
+@@ -56,4 +56,31 @@ public:
      float GetValue(Action* action) override;
  };
  
@@ -2397,7 +2397,7 @@ index 1b563b2..81a1460 100644
 +
  #endif
 diff --git a/modules/mod-playerbots/src/Ai/Raid/BWL/BWLStrategy.cpp b/modules/mod-playerbots/src/Ai/Raid/BWL/BWLStrategy.cpp
-index bb11a4a..8731619 100644
+index 962202c..d9952ff 100644
 --- a/modules/mod-playerbots/src/Ai/Raid/BWL/BWLStrategy.cpp
 +++ b/modules/mod-playerbots/src/Ai/Raid/BWL/BWLStrategy.cpp
 @@ -7,10 +7,24 @@
@@ -2425,7 +2425,7 @@ index bb11a4a..8731619 100644
      triggers.push_back(new TriggerNode("often", {
          NextAction("bwl check onyxia scale cloak", ACTION_RAID) }));
      triggers.push_back(new TriggerNode("bwl suppression device", {
-@@ -58,10 +72,59 @@ void RaidBwlStrategy::InitTriggers(std::vector<TriggerNode*>& triggers)
+@@ -59,10 +73,59 @@ void RaidBwlStrategy::InitTriggers(std::vector<TriggerNode*>& triggers)
      triggers.push_back(new TriggerNode("bwl nefarian corrupted totem", {
          NextAction("bwl nefarian kill corrupted totem", ACTION_RAID + 1) }));
  
@@ -2485,8 +2485,8 @@ index bb11a4a..8731619 100644
  }
  
  void RaidBwlStrategy::InitMultipliers(std::vector<Multiplier*>& multipliers)
-@@ -71,6 +134,9 @@ void RaidBwlStrategy::InitMultipliers(std::vector<Multiplier*>& multipliers)
-     multipliers.push_back(new VaelastraszBurningAdrenalineMultiplier(botAI));
+@@ -73,6 +136,9 @@ void RaidBwlStrategy::InitMultipliers(std::vector<Multiplier*>& multipliers)
+     multipliers.push_back(new EbonrocShadowMultiplier(botAI));
      multipliers.push_back(new NefarianCorruptedHealingMultiplier(botAI));
      multipliers.push_back(new NefarianCorruptedTotemMultiplier(botAI));
 +    multipliers.push_back(new BwlWyrmguardMultiplier(botAI));
@@ -2496,10 +2496,10 @@ index bb11a4a..8731619 100644
  
  void RaidBwlStrategy::AppendTargetExclusions(GuidSet& exclusions, TargetValueExclusionType type)
 diff --git a/modules/mod-playerbots/src/Ai/Raid/BWL/BWLTriggerContext.h b/modules/mod-playerbots/src/Ai/Raid/BWL/BWLTriggerContext.h
-index b3de2f6..e714fb7 100644
+index 1e5f904..efeb478 100644
 --- a/modules/mod-playerbots/src/Ai/Raid/BWL/BWLTriggerContext.h
 +++ b/modules/mod-playerbots/src/Ai/Raid/BWL/BWLTriggerContext.h
-@@ -40,9 +40,28 @@ public:
+@@ -41,9 +41,28 @@ public:
          creators["bwl nefarian positioning"] = &RaidBwlTriggerContext::bwl_nefarian_positioning;
          creators["bwl nefarian wild magic"] = &RaidBwlTriggerContext::bwl_nefarian_wild_magic;
          creators["bwl nefarian corrupted totem"] = &RaidBwlTriggerContext::bwl_nefarian_corrupted_totem;
@@ -2528,7 +2528,7 @@ index b3de2f6..e714fb7 100644
      }
  
  private:
-@@ -64,8 +83,27 @@ private:
+@@ -69,8 +88,27 @@ private:
      static Trigger* bwl_nefarian_wild_magic(PlayerbotAI* botAI) { return new BwlNefarianWildMagicTrigger(botAI); }
      static Trigger* bwl_nefarian_positioning(PlayerbotAI* botAI) { return new BwlNefarianPositioningTrigger(botAI); }
      static Trigger* bwl_nefarian_corrupted_totem(PlayerbotAI* botAI) { return new BwlNefarianCorruptedTotemTrigger(botAI); }
@@ -2557,7 +2557,7 @@ index b3de2f6..e714fb7 100644
  
  #endif
 diff --git a/modules/mod-playerbots/src/Ai/Raid/BWL/BWLTriggers.cpp b/modules/mod-playerbots/src/Ai/Raid/BWL/BWLTriggers.cpp
-index 6946ba7..c9a1dee 100644
+index e76b499..54b1569 100644
 --- a/modules/mod-playerbots/src/Ai/Raid/BWL/BWLTriggers.cpp
 +++ b/modules/mod-playerbots/src/Ai/Raid/BWL/BWLTriggers.cpp
 @@ -6,7 +6,11 @@
@@ -2572,7 +2572,7 @@ index 6946ba7..c9a1dee 100644
  
  using namespace BlackwingLairHelpers;
  
-@@ -122,14 +126,353 @@ bool BwlNefarianCorruptedTotemTrigger::IsActive()
+@@ -136,14 +140,353 @@ bool BwlNefarianCorruptedTotemTrigger::IsActive()
      return FindCorruptedTotem(botAI) != nullptr;
  }
  
@@ -2929,10 +2929,10 @@ index 6946ba7..c9a1dee 100644
 +    return !BwlFightHasOwnThreatRules(bot);
  }
 diff --git a/modules/mod-playerbots/src/Ai/Raid/BWL/BWLTriggers.h b/modules/mod-playerbots/src/Ai/Raid/BWL/BWLTriggers.h
-index 26bfbd5..42a4a32 100644
+index 424b4f8..9660202 100644
 --- a/modules/mod-playerbots/src/Ai/Raid/BWL/BWLTriggers.h
 +++ b/modules/mod-playerbots/src/Ai/Raid/BWL/BWLTriggers.h
-@@ -101,6 +101,85 @@ public:
+@@ -108,6 +108,85 @@ public:
      bool IsActive() override;
  };
  
@@ -3018,7 +3018,7 @@ index 26bfbd5..42a4a32 100644
  // Trash
  
  class BwlDeathTalonWyrmguardTankTrigger : public Trigger
-@@ -117,4 +196,66 @@ public:
+@@ -124,4 +203,66 @@ public:
      bool IsActive() override;
  };
  

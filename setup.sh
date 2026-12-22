@@ -507,6 +507,11 @@ set_conf "DungeonFinder.CastDeserter" "0" "$WS_CONF"
 # Same for battlegrounds: default 1 casts a Deserter spell on anyone who leaves a BG in progress.
 # 0 = leave a BG early with no penalty (matches the dungeon choice above; friendlier for LAN/bots).
 set_conf "Battleground.CastDeserter"  "0" "$WS_CONF"
+# No raid-boss regen when its chase path to the victim fails (default 1: after 5 s unreachable a raid
+# creature regains a third of its max health every 2 s until a path works). It is an anti-exploit for
+# humans on ledges; with bots it fired on a bot's pathing quirk and refilled Naxx40 Gluth 70% -> 100%
+# mid-fight (2026-12-03). Out-of-combat regen and evade resets are unaffected.
+set_conf "NpcRegenHPIfTargetIsUnreachable" "0" "$WS_CONF"
 # ── Individual Progression (mod-individual-progression) ──────────────────────
 if [[ "${IP_ENABLE:-1}" == "1" ]]; then
   # Core prerequisites required by IP's install doc.
@@ -545,6 +550,8 @@ if [[ "${IP_ENABLE:-1}" == "1" ]]; then
   set_conf "IndividualProgression.doableNaxx40Bosses_4H"       "${IP_DOABLE_NAXX40_4H:-1}"      "$IP_CONF"
   # Patchwerk "doable" mode: Hateful Strike at 80 % (17,680-18,280 before armor instead of 22,100-22,850).
   set_conf "IndividualProgression.doableNaxx40Bosses_Patchwerk" "${IP_DOABLE_NAXX40_PATCHWERK:-1}" "$IP_CONF"
+  # Gluth "doable" mode: he eats a zombie every 12 s instead of 3.
+  set_conf "IndividualProgression.doableNaxx40Bosses_Gluth" "${IP_DOABLE_NAXX40_GLUTH:-1}" "$IP_CONF"
   set_conf "IndividualProgression.BotAccountsRegex"            "${IP_BOT_ACCOUNTS_REGEX:-^RNDBOT.*}" "$IP_CONF"
   set_conf "IndividualProgression.BotAccountsMaxLevel"         "${IP_BOT_ACCOUNTS_MAX_LEVEL:-80}" "$IP_CONF"
   set_conf "IndividualProgression.ExcludedAccountsRegex"       "${IP_EXCLUDED_ACCOUNTS_REGEX:-}" "$IP_CONF"

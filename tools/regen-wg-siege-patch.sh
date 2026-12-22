@@ -93,17 +93,23 @@ if [[ "$MODE" == "0003" ]]; then
   exit 0
 fi
 P0003="$ROOT/patches/0003-playerbot-wintergrasp.patch"
-# PlayerbotAI.cpp is a shared registration file also touched by LATER patches (0014/0016; 0011 was
-# retired 2026-11 when upstream mod-playerbots absorbed its perf-monitor guard).
+# PlayerbotAI.cpp is a shared registration file also touched by LATER patches (0016, 0022 and
+# mod-era-talents' playerbots/02-era-ai; 0011 was retired 2026-11 when upstream mod-playerbots
+# absorbed its perf-monitor guard, 0014 2026-12 when upstream shipped its own Sunwell strategy).
 # 0004 is a MIDDLE patch, so those can't be added to the pristine+0003 baseline (their hunks were
 # cut WITH 0004 applied, and won't apply to a tree that lacks it). Instead we REVERSE-apply their
 # PlayerbotAI.cpp hunks from the diff's worktree copy, leaving pristine+0003+0004 — see step 5b.
+# RUN THIS ON A MINIMAL STACK (0001..0004 applied). On the full stack it still absorbs 0019's
+# TriggerContext.h hunks and era 01-factory's AiFactory.cpp hunks (the EraTalentBots canary trips) —
+# only PlayerbotAI.cpp has a later-patch strip. 2026-12-22: 0004's SpellHistory port only touched
+# the new file WintergraspSiegeStrategy.cpp, so that section was re-cut by hand instead.
 # Keep this list current: every patch after 0004 that edits PlayerbotAI.cpp MUST be listed, or the
 # regen silently re-absorbs its hunks into 0004 (the contamination trap that shipped a broken 0004).
-P_LATER_PBAI=("$ROOT/patches/0016-playerbot-aq40.patch" \
-              "$ROOT/patches/0014-playerbot-sunwell.patch")  # REVERSE order (last patch first)
+P_LATER_PBAI=("$AC/modules/mod-era-talents/patches/playerbots/02-era-ai.patch" \
+              "$ROOT/patches/0022-playerbot-naxx40.patch" \
+              "$ROOT/patches/0016-playerbot-aq40.patch")  # REVERSE order (last patch first)
 # Per-patch PlayerbotAI.cpp presence markers, index-aligned with P_LATER_PBAI (see step 5b).
-P_LATER_PBAI_MARK=("case 531:" "case 580:")
+P_LATER_PBAI_MARK=("EraTalentBots_ResolveSpellId" "spellInfo->Id == 28169" "Aq40OverlayHelpers.h")
 
 [[ -d "$PB/.git" ]] || { echo "ERROR: $PB is not a git clone (run setup.sh first)" >&2; exit 1; }
 [[ -f "$P0003" ]]   || { echo "ERROR: missing $P0003 (baseline needs 0003's shared-file hunks)" >&2; exit 1; }
@@ -222,13 +228,13 @@ cp "$TMP/AiFactory.cpp"              "$PB/src/Bot/Factory/AiFactory.cpp"
 cp "$TMP/PlayerbotAI.cpp"            "$PB/src/Bot/PlayerbotAI.cpp"
 cp "$TMP/RandomPlayerbotMgr.cpp"     "$PB/src/Bot/RandomPlayerbotMgr.cpp"
 cp "$TMP/BattlefieldWG.cpp"          "$AC/src/server/game/Battlefield/Zones/BattlefieldWG.cpp"
-#    - 5b. PlayerbotAI.cpp only: the saved copy carries 0011/0014/0016 too (all edit this file).
+#    - 5b. PlayerbotAI.cpp only: the saved copy carries 0016/0022/era 02 too (all edit this file).
 #      REVERSE-apply their PlayerbotAI.cpp hunks (reverse order) to strip them back to
 #      pristine+0003+0004, so the diff below emits ONLY 0004's hunks. Without this the regen
 #      silently absorbs their registration lines into 0004 (the contamination trap).
 #      NB the strip is CONDITIONAL on the patch's PlayerbotAI.cpp MARKER actually being present.
 #      When 0004 is regenerated on a MINIMAL STACK (numeric-order porting after an upstream bump —
-#      only 0001..0004 applied), 0011/0014/0016 are not on the tree and there is nothing to strip
+#      only 0001..0004 applied), the later patches are not on the tree and there is nothing to strip
 #      (and their patch files may be stale mid-bump, so `apply -R --check` is not a usable probe).
 #      The marker decides: present -> the reverse MUST succeed; absent -> skip. The output canaries
 #      below (case 531 / case 580 / PerfMonitorOperation) enforce the no-contamination result.
@@ -288,9 +294,9 @@ done
 grep -q "^diff --git a/src/server/game/Battlefield/Zones/BattlefieldWG.cpp" "$TMP/0004.patch" \
   || { echo "GATE FAIL: core BattlefieldWG.cpp hunk missing (fork-only regen trap)" >&2; exit 1; }
 # Canaries: 0005 (ArenaCoord), 0003 (AcceptWintergraspInvitation), plus the later PlayerbotAI.cpp
-# sharers stripped in 5b — 0016 registers `case 531` (AQ40), 0014 `case 580` (Sunwell), 0011
-# `PerfMonitorOperation`. Any of these in 0004 means the strip regressed and contamination is back.
-for canary in "ArenaCoord" "AcceptWintergraspInvitation" "case 531:" "case 580:" "PerfMonitorOperation"; do
+# sharers stripped in 5b — 0016 `Aq40Overlay`, 0022 `Naxx40` / 28169, era 02 `EraTalentBots`.
+# Any of these in 0004 means the strip regressed and contamination is back.
+for canary in "ArenaCoord" "AcceptWintergraspInvitation" "Aq40Overlay" "Naxx40" "28169" "EraTalentBots"; do
   if grep -q "$canary" "$TMP/0004.patch"; then
     echo "GATE FAIL: contaminated with other-patch content: $canary" >&2; exit 1
   fi

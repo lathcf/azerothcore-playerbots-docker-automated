@@ -1,8 +1,8 @@
 diff --git a/src/server/game/Entities/Unit/Unit.cpp b/src/server/game/Entities/Unit/Unit.cpp
-index 03eafa28..c094e538 100644
+index 65ae673c..86c73b51 100644
 --- a/src/server/game/Entities/Unit/Unit.cpp
 +++ b/src/server/game/Entities/Unit/Unit.cpp
-@@ -3773,6 +3773,22 @@ void Unit::_UpdateSpells(uint32 time)
+@@ -3819,6 +3819,22 @@ void Unit::_UpdateSpells(uint32 time)
          }
      }
  
@@ -26,14 +26,14 @@ index 03eafa28..c094e538 100644
      // are deleted later in _DeleteRemovedAuras)
      m_auraUpdateSnapshot.clear();
 diff --git a/src/server/game/Entities/Unit/Unit.h b/src/server/game/Entities/Unit/Unit.h
-index 05caeca0..9c3b6f48 100644
+index f8f5dae8..c54ee625 100644
 --- a/src/server/game/Entities/Unit/Unit.h
 +++ b/src/server/game/Entities/Unit/Unit.h
-@@ -2256,6 +2256,7 @@ private:
+@@ -2259,6 +2259,7 @@ private:
      uint32 m_state;                                     // Even derived shouldn't modify
      uint32 m_CombatTimer;
      uint32 m_lastManaUse;                               // msecs
 +    uint32 m_botAuraUpdateTimer = 0;                    // accumulated diff between batched bot aura sweeps
      //TimeTrackerSmall m_movesplineTimer;
- 
-     Diminishing m_Diminishing;
+     bool _flightSplineSyncDue = false;                  // set by Heartbeat(), sent after the spline update
+     bool _disableGravity = false;                       // server-set gravity state for client-controlled units

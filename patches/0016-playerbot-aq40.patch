@@ -1,8 +1,595 @@
-diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40ActionContext.h b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40ActionContext.h
+diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40HuhuranRules.h b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40HuhuranRules.h
 new file mode 100644
-index 0000000..eb3fc10
+index 0000000..1aff568
 --- /dev/null
-+++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40ActionContext.h
++++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40HuhuranRules.h
+@@ -0,0 +1,253 @@
++/*
++ * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
++ * information; released under GNU GPL v2 license, redistribute/modify under version 2 of the License,
++ * or (at your option) any later version.
++ */
++
++// Pure rules for AQ40 Princess Huhuran (overlay patch 0016). Deliberately free of core and
++// playerbots includes so tests/test_aq40_huhuran_rules.cpp builds it standalone.
++// Spec: docs/superpowers/specs/2026-10-20-playerbot-aq40-huhuran-design.md (overlay repo).
++
++#ifndef PLAYERBOTS_AQ40HUHURANRULES_H
++#define PLAYERBOTS_AQ40HUHURANRULES_H
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <utility>
++#include <vector>
++
++namespace Aq40HuhuranRules
++{
++    struct Pt
++    {
++        float x;
++        float y;
++    };
++
++    constexpr float PI_F = 3.14159265358979f;
++
++    // Ring radii, both centred on the park spot P (spec §4.3).
++    constexpr float RANGED_RADIUS = 17.0f;   // inner ring: ranged DPS bots
++    constexpr float HEALER_RADIUS = 32.0f;   // outer ring: healer bots
++    // Noxious Poison splash reach (spec §4.3 constraint 1).
++    constexpr float SPLASH_REACH = 16.5f;
++
++    // Parking (spec §4.2, rev 2 §7.2 #3). Hysteresis: parked at <= 6 y, re-park once she is beyond 8 y.
++    constexpr float PARKED_RADIUS = 6.0f;
++    constexpr float REPARK_RADIUS = 8.0f;
++    // A bot counts as on its spot within this distance (spec §4.3).
++    constexpr float SLOT_TOLERANCE = 1.5f;
++
++    // Opener hold fails open after 45 s (rev 2, spec §7.2 #1).
++    constexpr uint32_t OPENER_FAILOPEN_MS = 45000;
++
++    // Rev 3 (spec §8.2 #2): a warrior MT's Last Stand goes off once below this HP % during Berserk.
++    constexpr float LAST_STAND_HP_PCT = 50.0f;
++    // Rev 3 (spec §8.2 #4): the one-time healer mana refill only within this long of the first Berserk tick seen
++    // in the instance (the Nefarian landing-refill window), so a healer revived later is not refilled.
++    constexpr uint32_t MANA_REFILL_WINDOW_MS = 5000;
++
++    // spell_huhuran_poison_bolt truncates to the 15 nearest players (spec §1 / §4.6).
++    constexpr uint32_t BOLT_TARGETS = 15;
++    // [Aq40Huhuran] diag cadence (spec §4.6).
++    constexpr uint32_t DIAG_INTERVAL_MS = 5000;
++
++    // Spot `rank` of `count` evenly spaced on the ring (spec §4.3). Requires rank < count.
++    inline Pt RingSpot(Pt centre, float radius, uint32_t count, uint32_t rank, float refBearing)
++    {
++        float const a = refBearing + 2.0f * PI_F * (static_cast<float>(rank) + 0.5f) / static_cast<float>(count);
++        return Pt{centre.x + radius * std::cos(a), centre.y + radius * std::sin(a)};
++    }
++
++    // How many of `others` lie within `reach` of `victim` (Noxious Poison splash, spec §4.3).
++    inline uint32_t PointsWithin(Pt victim, std::vector<Pt> const& others, float reach)
++    {
++        uint32_t n = 0;
++        for (Pt const& p : others)
++        {
++            float const dx = p.x - victim.x;
++            float const dy = p.y - victim.y;
++            if (std::sqrt(dx * dx + dy * dy) <= reach)
++                ++n;
++        }
++        return n;
++    }
++
++    // Non-tank bots hold fire until she has been parked once this attempt, failing open (rev 2, spec §7.2 #1).
++    // The first pull showed why "until her victim is a tank" was not enough: a backpedalling MT builds almost
++    // no threat, so full DPS out-threatened it mid-drag and she never reached P.
++    inline bool HoldFireOnHuhuran(bool everParked, uint32_t msSinceEngage)
++    {
++        return !everParked && msSinceEngage < OPENER_FAILOPEN_MS;
++    }
++
++    // Threat discipline after the hold (rev 2, spec §7.2 #2), mirroring BWL's BwlThreatBlocked /
++    // BWL_THREAT_* (copied, not called). The denominator comes from ThreatDenominator below.
++    constexpr float THREAT_LIMIT = 0.80f;       // DPS: veto threat-generating actions at/above this (with headroom)
++    constexpr float THREAT_STOP = 0.90f;        // DPS: hard-stop a running auto-attack/auto-shot at/above this
++    // Off-tanks (rev 3, spec §8.2 #3): up to the MT's threat, so they out-threaten uncapped heal threat. She only
++    // switches victim above 110 % in melee, so 1.05 still never takes her off a living MT.
++    constexpr float OFFTANK_THREAT_LIMIT = 1.00f;
++    constexpr float OFFTANK_THREAT_STOP = 1.05f;
++    // A ratio checked before a cast does not bound that cast's own threat: ~one big level-60 crit.
++    constexpr float THREAT_HEADROOM = 1500.0f;
++
++    // Threat order MT > backup > DPS (fix round 1, R11; mirrors BwlNefarianRules::ThreatRatio's role split).
++    // The MT is never capped. An off-tank is capped against the MT. Everyone else (DPS) is capped against the
++    // top living off-tank (highest threat of a living role tank other than the MT) when it has threat on her,
++    // else against the MT - so when the MT dies she turns to an off-tank, not a DPS. 0 = no cap.
++    enum class ThreatRole
++    {
++        MainTank,
++        OffTank,
++        Other
++    };
++
++    // Rev 5 §10.3 "DPS unload in Berserk": once she is berserk, DPS (Other) are capped against the MT's threat
++    // with NO headroom (ratios below). By Berserk the MT holds ~90 s of threat, so in practice DPS are uncapped;
++    // she switches only above 110 % (melee) / 130 % (range), so she is never pulled off the MT. Off-tanks and
++    // healers are unchanged.
++    // Fix round 1 (R14): in Berserk the order stays MT > off-tank > DPS, all against the MT with no headroom:
++    // off-tanks 1.05 / 1.08, DPS 1.00 / 1.03 - every one under her 110 % melee switch.
++    constexpr float BERSERK_DPS_THREAT_LIMIT = 1.00f;
++    constexpr float BERSERK_DPS_THREAT_STOP = 1.03f;
++    constexpr float BERSERK_OFFTANK_THREAT_LIMIT = 1.05f;
++    constexpr float BERSERK_OFFTANK_THREAT_STOP = 1.08f;
++
++    inline float ThreatDenominator(ThreatRole role, float mtThreat, float backupThreat, bool berserk = false)
++    {
++        if (role == ThreatRole::MainTank)
++            return 0.0f;
++        if (role == ThreatRole::Other && backupThreat > 0.0f && !berserk)
++            return backupThreat;
++        return mtThreat > 0.0f ? mtThreat : 0.0f;
++    }
++
++    // Per-role ratios: off-tanks 1.00 / 1.05 of the MT (rev 3), everyone else 0.80 / 0.90 of the top off-tank.
++    inline float ThreatLimit(ThreatRole role, bool berserk = false)
++    {
++        if (role == ThreatRole::OffTank)
++            return berserk ? BERSERK_OFFTANK_THREAT_LIMIT : OFFTANK_THREAT_LIMIT;
++        return (role == ThreatRole::Other && berserk) ? BERSERK_DPS_THREAT_LIMIT : THREAT_LIMIT;
++    }
++    inline float ThreatStop(ThreatRole role, bool berserk = false)
++    {
++        if (role == ThreatRole::OffTank)
++            return berserk ? BERSERK_OFFTANK_THREAT_STOP : OFFTANK_THREAT_STOP;
++        return (role == ThreatRole::Other && berserk) ? BERSERK_DPS_THREAT_STOP : THREAT_STOP;
++    }
++    // The veto's absolute headroom: none for berserk off-tanks and DPS (§10.3, R14), THREAT_HEADROOM otherwise.
++    inline float ThreatHeadroom(ThreatRole role, bool berserk = false)
++    {
++        return ((role == ThreatRole::Other || role == ThreatRole::OffTank) && berserk) ? 0.0f : THREAT_HEADROOM;
++    }
++
++    // The veto gate: own + THREAT_HEADROOM >= limit(role) x denom. No cap when the denominator is 0 (and the MT,
++    // whose denominator is always 0, is never capped).
++    inline bool ThreatVetoed(ThreatRole role, float own, float denom, bool berserk = false)
++    {
++        return denom > 0.0f && own + ThreatHeadroom(role, berserk) >= ThreatLimit(role, berserk) * denom;
++    }
++
++    // The hard stop, on the plain ratio (no headroom). No cap when the denominator is 0.
++    inline bool ThreatHardStop(ThreatRole role, float own, float denom, bool berserk = false)
++    {
++        return denom > 0.0f && own >= ThreatStop(role, berserk) * denom;
++    }
++
++    // Off-tanks stack on the MT's side (rev 2, spec §7.2 #3): her position + (her combat reach + 1.5 y) along
++    // her -> MT, rotated +20, -20, +40, -40 ... deg by off-tank rank. When the MT dies she turns to a body
++    // standing where the MT stood, so she barely moves off P.
++    constexpr float OFFTANK_REACH_EXTRA = 1.5f;
++    constexpr float OFFTANK_BEARING_STEP = 20.0f * PI_F / 180.0f;
++    // An off-tank counts as on its spot within this distance.
++    constexpr float OFFTANK_SPOT_TOLERANCE = 2.0f;
++
++    inline float OffTankBearingOffset(uint32_t rank)
++    {
++        float const magnitude = static_cast<float>(rank / 2 + 1) * OFFTANK_BEARING_STEP;
++        return (rank % 2 == 0) ? magnitude : -magnitude;
++    }
++
++    inline Pt OffTankSpot(Pt boss, Pt mt, float bossCombatReach, uint32_t rank)
++    {
++        float const dx = mt.x - boss.x;
++        float const dy = mt.y - boss.y;
++        // The MT on top of her has no bearing: use 0 rather than atan2(0, 0)'s platform-defined sign games.
++        float const base = (dx * dx + dy * dy) > 1e-6f ? std::atan2(dy, dx) : 0.0f;
++        float const a = base + OffTankBearingOffset(rank);
++        float const r = bossCombatReach + OFFTANK_REACH_EXTRA;
++        return Pt{boss.x + r * std::cos(a), boss.y + r * std::sin(a)};
++    }
++
++    // Healer tank priority in Berserk (rev 2, spec §7.2 #4): ceil(n / 2) of the n living healer bots are tank
++    // healers - the ones NEAREST the MT (fix round 1, R12). The first ceil(n/2) by ring rank was a contiguous
++    // arc that could sit on the far side of the ring, beyond 40 y of the MT.
++    inline uint32_t TankHealerCount(uint32_t healers) { return (healers + 1) / 2; }
++    inline bool IsTankHealer(uint32_t rank, uint32_t healers) { return rank < TankHealerCount(healers); }
++
++    struct HealerDist
++    {
++        float distToMt;  // 2-D
++        uint64_t guid;   // tie-break
++    };
++    // `self` is a tank healer: among the TankHealerCount(n) nearest the MT, ties by GUID. False when absent.
++    inline bool IsNearestTankHealer(std::vector<HealerDist> healers, uint64_t self)
++    {
++        std::sort(healers.begin(), healers.end(), [](HealerDist const& a, HealerDist const& b)
++                  { return a.distToMt != b.distToMt ? a.distToMt < b.distToMt : a.guid < b.guid; });
++        uint32_t const n = static_cast<uint32_t>(healers.size());
++        for (uint32_t i = 0; i < n; ++i)
++            if (healers[i].guid == self)
++                return IsTankHealer(i, n);
++        return false;
++    }
++
++    // A tank healer heals the MT when it is under TANK_HEAL_PCT, else the lowest-HP% role tank under it.
++    constexpr float TANK_HEAL_PCT = 90.0f;
++    struct TankHp
++    {
++        bool isMt;
++        float hpPct;
++    };
++    // Index into `tanks` of the tank to heal, or -1 for none.
++    inline int PickTankHealTarget(std::vector<TankHp> const& tanks)
++    {
++        for (size_t i = 0; i < tanks.size(); ++i)
++            if (tanks[i].isMt && tanks[i].hpPct < TANK_HEAL_PCT)
++                return static_cast<int>(i);
++        int best = -1;
++        for (size_t i = 0; i < tanks.size(); ++i)
++            if (tanks[i].hpPct < TANK_HEAL_PCT && (best < 0 || tanks[i].hpPct < tanks[static_cast<size_t>(best)].hpPct))
++                best = static_cast<int>(i);
++        return best;
++    }
++
++    // Ring spots latch at engage (rev 4, spec §9.2): true from the first view of the attempt, wherever she is.
++    // Supersedes the 8 y / 30 s-within-20 y rules (§4.3, R8): pull 3's ranged and healers followed the dragging
++    // MT in a clump and one Noxious Poison hit 35 (8 healers). The MT now drags her into already-formed rings;
++    // healers are out of the MT's heal range for part of the drag (~15-20 s), an accepted cost. Kept as a rule
++    // (rather than a bare `true` at the call site) so the latch point stays documented and tested.
++    inline bool SpotsLatch(bool /*alreadyLatched*/) { return true; }
++
++    // Parked hysteresis (spec §4.2): stay parked to REPARK_RADIUS, become parked at PARKED_RADIUS.
++    inline bool UpdateParked(bool wasParked, float bossDistToPark)
++    {
++        return wasParked ? bossDistToPark <= REPARK_RADIUS : bossDistToPark <= PARKED_RADIUS;
++    }
++
++    // Healers among the `n` nearest bodies to her: the predicted Poison Bolt set (spec §4.6).
++    inline uint32_t HealersAmongNearest(std::vector<std::pair<float, bool>> distIsHealer, uint32_t n)
++    {
++        std::sort(distIsHealer.begin(), distIsHealer.end(),
++                  [](std::pair<float, bool> const& a, std::pair<float, bool> const& b) { return a.first < b.first; });
++        uint32_t healers = 0;
++        for (size_t i = 0; i < distIsHealer.size() && i < n; ++i)
++            if (distIsHealer[i].second)
++                ++healers;
++        return healers;
++    }
++}
++
++#endif
+diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Multipliers.h b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Multipliers.h
+index 29627d9..d7ee772 100644
+--- a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Multipliers.h
++++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Multipliers.h
+@@ -8,6 +8,7 @@
+ #define PLAYERBOTS_AQ40MULTIPLIERS_H
+ 
+ #include "Aq40Helpers.h"
++#include "Aq40Overlay.h"
+ #include "EncounterHelpers.h"
+ #include "Multiplier.h"
+ #include <optional>
+@@ -30,7 +31,8 @@ public:
+             return 1.0f;
+         bool const inProgress = _encounter ? Aq40Helpers::IsInEncounter(bot, *_encounter)
+                                            : EncounterHelpers::IsEncounterInProgress(bot, Aq40Helpers::AQ40_MAP_ID);
+-        return inProgress ? GetValueInEncounter(action) : 1.0f;
++        // Overlay patch 0016: the overlay's Twin Emperors / Huhuran / C'Thun strategies own those encounters.
++        return inProgress && !Aq40Overlay::OwnsEncounter(bot) ? GetValueInEncounter(action) : 1.0f;
+     }
+ 
+ protected:
+diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Overlay.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Overlay.cpp
+new file mode 100644
+index 0000000..9ba5f01
+--- /dev/null
++++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Overlay.cpp
+@@ -0,0 +1,261 @@
++/*
++ * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
++ * information; released under GNU GPL v2 license, redistribute/modify under version 2 of the License,
++ * or (at your option) any later version.
++ */
++
++#include "Aq40Overlay.h"
++
++#include "Aq40OverlayHelpers.h"
++#include "Aq40OverlayCthunHelpers.h"
++#include "Aq40OverlayMultipliers.h"
++#include "InstanceScript.h"
++#include "Playerbots.h"
++#include "Strategy.h"
++
++using namespace TempleOfAhnQirajHelpers;
++
++bool Aq40Overlay::OwnsEncounter(Player* bot)
++{
++    if (!bot || bot->GetMapId() != AQ40_MAP_ID)
++        return false;
++    InstanceScript* const instance = bot->GetInstanceScript();
++    if (!instance)
++        return false;
++    // A PROVISIONAL (unauthored) station set leaves our strategy inert, so upstream keeps that boss.
++    return (!TWINS_STATIONS_PROVISIONAL && instance->GetBossState(AQT_DATA_TWIN_EMPERORS) == IN_PROGRESS) ||
++           (!HUHURAN_STATIONS_PROVISIONAL && instance->GetBossState(AQT_DATA_HUHURAN) == IN_PROGRESS) ||
++           instance->GetBossState(AQT_DATA_CTHUN) == IN_PROGRESS;
++}
++
++// Relevances are set against how OFTEN each competitor fires, not just how urgent it is: an
++// always-active action starves anything ranked under it. ACTION_RAID is 60, ACTION_EMERGENCY 90.
++void Aq40Overlay::InitTriggers(std::vector<TriggerNode*>& triggers)
++{
++    // Housekeeping, and harmless: only fires out of combat with the encounter not running.
++    triggers.push_back(new TriggerNode("aq40 twins not in combat", {
++        NextAction("aq40 twins erase trackers", ACTION_EMERGENCY + 11) }));
++
++    // ~3000 fire in 15y on a 3s fuse - the only mechanic here with a hard clock.
++    triggers.push_back(new TriggerNode("aq40 twins in explode radius", {
++        NextAction("aq40 twins clear explode", ACTION_EMERGENCY + 4) }));
++
++    // ~1500 per 2s in 10y plus a -30% slow.
++    triggers.push_back(new TriggerNode("aq40 twins in blizzard", {
++        NextAction("aq40 twins clear blizzard", ACTION_EMERGENCY + 3) }));
++
++    // Above generic target selection so bots actually switch to a Mutated Bug (+300% health,
++    // +1800% physical damage, 240s), below the movement emergencies because dying while dutifully
++    // retargeting is a poor trade.
++    triggers.push_back(new TriggerNode("aq40 twins wrong target", {
++        NextAction("aq40 twins focus target", ACTION_EMERGENCY + 1) }));
++
++    // ---- v2 (spec 2026-10-22 §5): two fixed sides A/B, a melee tank and a warlock tank per side, one active and
++    // one waiting for the twin that lands there at the next Twin Teleport. ----
++
++    // The 2 s landing window: everyone but the pickup tank (and every pet) leaves both clear radii, so the pickup
++    // tank is the nearest body when the twin lands (+2000 threat to the nearest). Above the hazard dodges: a lost
++    // roll means a twin dragged across the room.
++    triggers.push_back(new TriggerNode("aq40 twins in landing zone", {
++        NextAction("aq40 twins landing clear", ACTION_EMERGENCY + 6) }));
++
++    // Revision 7 §16.1, the universal burst escape: any bot within 12.5 y of a living, non-passive Vek'lor steps out
++    // to 16 y, every role included. Native combat movement (melee chasing a bug or its target, reach) still walked
++    // bots into Arcane Burst; the §13.3 berth only routes the strategy's own moves. Below the landing clear, above the
++    // Explode dodge (+4).
++    triggers.push_back(new TriggerNode("aq40 twins in burst range", {
++        NextAction("aq40 twins clear burst", ACTION_EMERGENCY + 5) }));
++
++    // Revision 2 §11.2, the no-drag rule: a wrong victim never drags a twin - 12-40 y from Vek'lor, or walk
++    // Vek'nilash to his side's melee tank. Revision 11 §20.1: while the twins are closer than 100 y, or with no living
++    // active melee tank, any Vek'nilash victim kites him to the drag station instead. The movement multiplier vetoes
++    // every other mover for it. Above focus target, so the wrong victim moves before it retargets.
++    triggers.push_back(new TriggerNode("aq40 twins wrong victim", {
++        NextAction("aq40 twins victim hold", ACTION_EMERGENCY + 2) }));
++
++    // Revision 3 §12.2: while the twins are closer than 100 y the active melee tank kites Vek'nilash back toward the
++    // authored station farther from Vek'lor; otherwise nobody drags him and his side's anchor follows him.
++    triggers.push_back(new TriggerNode("aq40 twins boss off station", {
++        NextAction("aq40 twins hold station", ACTION_RAID + 4) }));
++
++    // Healers, waiting tanks, the active warlock and (Revision 3 §12.1) melee in the pre-swap move walk to their owned
++    // spots, all anchored on the bosses (§12.2) and pushed out of burst range (Revision 9 §18.2). No caster keep-out
++    // and (Revision 9 §18.1) no ranged arcs: ranged Dps use native reach to range.
++    triggers.push_back(new TriggerNode("aq40 twins off spot", {
++        NextAction("aq40 twins hold spot", ACTION_RAID + 3) }));
++
++    // The active warlock, wherever it can cast from (ruling R13 F1): Searing Pain by name (Shadow Ward when he is on
++    // it).
++    triggers.push_back(new TriggerNode("aq40 twins warlock tank due", {
++        NextAction("aq40 twins warlock tank", ACTION_RAID + 2) }));
++
++    // The hard stop of a running auto-attack / auto-shot / wand on a twin: at 0.90 of its designated active tank's
++    // threat, or while holding fire (ruling R8). The multiplier's vetoes cannot stop one already running.
++    triggers.push_back(new TriggerNode("aq40 twins threat hold", {
++        NextAction("aq40 twins threat hold", ACTION_RAID + 1) }));
++
++    // Lowest of the family, so it cannot starve anything (tied with the threat hold, which only fires while the bot
++    // is attacking; the pet action returns false once the pets are where they belong).
++    triggers.push_back(new TriggerNode("aq40 twins pet on wrong twin", {
++        NextAction("aq40 twins direct pets", ACTION_RAID + 1) }));
++
++    // Revision 6 §15.1: side tank heals. Bot healers only heal their own subgroup plus the raid's main tank, and the
++    // warlock tanks sit in healerless subgroups, so each latched healer heals its own side's designated tanks by name.
++    // Above every stock heal, below the movement holds (Huhuran's Berserk tank heal shape). Tied with the threat hold
++    // (never active for a healer) and the pet action (a healer's Shadowfiend at most; false once it is placed). Stock
++    // healing runs whenever no side tank needs it.
++    triggers.push_back(new TriggerNode("aq40 twins tank heal", {
++        NextAction("aq40 twins tank heal", ACTION_RAID + 1) }));
++
++    // ---- form-up and the pull (spec §5.5, rewritten 2026-10-22). Out of combat only (both need IsTwinsFormUp). ----
++
++    // Every bot walks to its staging spot and holds it (follow vetoed); the lowest-guid melee tank whispers the
++    // master once everyone is on their spot. Same row as hold spot: the two never run at once.
++    triggers.push_back(new TriggerNode("aq40 twins form up", {
++        NextAction("aq40 twins stage", ACTION_RAID + 3) }));
++
++    // The owner's "twins pull" (a chat-command trigger, named exactly that): only warlock A acts, on S_A. The top of
++    // the family, so the cast is never queued behind a stage step.
++    triggers.push_back(new TriggerNode("twins pull", {
++        NextAction("aq40 twins pull", ACTION_EMERGENCY + 12) }));
++
++    // NOTE what is absent: melee DPS movement, except the landing clear, the wrong-victim hold and the pre-swap
++    // move (Revision 3 §12.1). After a window a melee bot's twin is beside it, and native combat movement engages it.
++    // Fixed (anchored) spots are for bodies that must be in a known place at the roll: healers and the four
++    // designated tanks (Revision 9 §18.1: ranged Dps are native too).
++
++    // ---- C'Thun ----
++    // The two encounters never run at once, so relevance values overlapping the Twins ones are fine.
++
++    triggers.push_back(new TriggerNode("aq40 cthun not in combat", {
++        NextAction("aq40 cthun erase trackers", ACTION_EMERGENCY + 11) }));
++
++    // Bots cannot fire the client-side exit trigger; this walks them there and sends it.
++    triggers.push_back(new TriggerNode("aq40 cthun in stomach", {
++        NextAction("aq40 cthun exit stomach", ACTION_EMERGENCY + 6) }));
++
++    // Bots get no client gravity: the swallow and the stomach exit leave them hovering, and a fall's
++    // FALLING flag never clears (every cast-time spell fails). Teleport down / scrub the flag.
++    // Bots ride in with a mounted master; once in place they must dismount to fight.
++    triggers.push_back(new TriggerNode("aq40 cthun mounted in place", {
++        NextAction("aq40 cthun dismount", ACTION_EMERGENCY + 8) }));
++
++    triggers.push_back(new TriggerNode("aq40 cthun stomach airborne", {
++        NextAction("aq40 cthun drop to floor", ACTION_EMERGENCY + 7) }));
++
++    // ~50k per tick, 5y either side of the Eye's facing, unlimited range.
++    triggers.push_back(new TriggerNode("aq40 cthun in glare path", {
++        NextAction("aq40 cthun dodge glare", ACTION_EMERGENCY + 5) }));
++
++    // Break the Green Beam chain at its source during the 2s cast.
++    triggers.push_back(new TriggerNode("aq40 cthun near beam target", {
++        NextAction("aq40 cthun clear beam", ACTION_EMERGENCY + 4) }));
++
++    // The Eye's first four beams all go to the puller; it drags them to the far side so the raid
++    // can spread.
++    triggers.push_back(new TriggerNode("aq40 cthun opening puller", {
++        NextAction("aq40 cthun run to far side", ACTION_EMERGENCY + 3) }));
++
++    // Stomach: walk into range of the Flesh Tentacle (pathfinding reach fails in there). Below
++    // "focus target" so the target is chosen first.
++    triggers.push_back(new TriggerNode("aq40 cthun stomach far from tentacle", {
++        NextAction("aq40 cthun stomach close in", ACTION_EMERGENCY) }));
++
++    // Below the hazard moves: dying while dutifully retargeting is a poor trade.
++    triggers.push_back(new TriggerNode("aq40 cthun wrong target", {
++        NextAction("aq40 cthun focus target", ACTION_EMERGENCY + 1) }));
++
++    // FIXED spots, spaced >= 12y by construction: everyone returns to their own spot whenever off it
++    // (melee stage off the puller's lane until its 4th beam has landed). No disperse.
++    triggers.push_back(new TriggerNode("aq40 cthun not formed", {
++        NextAction("aq40 cthun form up", ACTION_RAID + 3) }));
++
++    // ---- Huhuran ----
++    // Spec docs/superpowers/specs/2026-10-20-playerbot-aq40-huhuran-design.md (overlay repo), §4.2-4.3.
++
++    triggers.push_back(new TriggerNode("aq40 huhuran not in combat", {
++        NextAction("aq40 huhuran erase trackers", ACTION_EMERGENCY + 11) }));
++
++    // The MT's drag onto P: close, take her, back her toward T while she is on it and not parked.
++    triggers.push_back(new TriggerNode("aq40 huhuran mt has work", {
++        NextAction("aq40 huhuran park boss", ACTION_RAID + 4) }));
++
++    // Stock off-tanks idle while she is on the MT (FindTargetForTankStrategy); she is taunt-immune, so
++    // backup threat must be built by attacking. Rev 2 (spec §7.2 #3): also walks each off-tank to its melee
++    // spot beside the MT, so an MT death leaves her turning to a body where the MT stood.
++    triggers.push_back(new TriggerNode("aq40 huhuran off tank idle", {
++        NextAction("aq40 huhuran off tank engage", ACTION_RAID + 3) }));
++
++    // Ring spots, latched at engage (rev 4, spec §9.2): ranged and healers form the rings while the MT drags.
++    triggers.push_back(new TriggerNode("aq40 huhuran off spot", {
++        NextAction("aq40 huhuran hold spot", ACTION_RAID + 3) }));
++
++    // Rev 2 (spec §7.2 #2): the threat hard stop, at BWL's "bwl threat hold" relevance. The multiplier's
++    // vetoes cannot stop an auto-attack or auto-shot that is already running. Healers are never active.
++    triggers.push_back(new TriggerNode("aq40 huhuran threat hold", {
++        NextAction("aq40 huhuran threat hold", ACTION_RAID + 1) }));
++
++    // Rev 2 (spec §7.2 #4): Berserk tank healers. BWL's tank-only priest heal sits at ACTION_RAID + 1, which
++    // is above every stock heal (ACTION_CRITICAL_HEAL 30 and its +N rows); below the hold-spot row so a
++    // displaced tank healer walks back first. Healers are never active on the threat hold, so the two
++    // rows never compete.
++    triggers.push_back(new TriggerNode("aq40 huhuran tank heal", {
++        NextAction("aq40 huhuran tank heal", ACTION_RAID + 1) }));
++
++    // Rev 3 (spec §8.2 #2): the MT's Berserk defensive outranks the park/threat rows (and its own rotation):
++    // pull 2's MT died within ~5 s of Berserk. Off-GCD or instant, so it costs the tank rotation one tick.
++    triggers.push_back(new TriggerNode("aq40 huhuran mt berserk defensive", {
++        NextAction("aq40 huhuran mt berserk defensive", ACTION_EMERGENCY) }));
++
++    LOG_DEBUG("playerbots", "[Aq40Cthun] strategy loaded: cthun={} eye={} exitAT={} acidExit={}",
++              TempleOfAhnQirajHelpers::AQT_DATA_CTHUN,
++              TempleOfAhnQirajHelpers::AQT_DATA_EYE_OF_CTHUN,
++              TempleOfAhnQirajHelpers::AT_CTHUN_STOMACH_EXIT,
++              TempleOfAhnQirajHelpers::CTHUN_ACID_EXIT_STACKS);
++
++    LOG_DEBUG("playerbots",
++              "[Aq40Twins] strategy loaded: twins={} veklor={} veknilash={} A=({:.1f},{:.1f}) B=({:.1f},{:.1f}) "
++              "sep={:.1f}",
++              TempleOfAhnQirajHelpers::AQT_DATA_TWIN_EMPERORS,
++              TempleOfAhnQirajHelpers::AQT_DATA_VEKLOR,
++              TempleOfAhnQirajHelpers::AQT_DATA_VEKNILASH,
++              TempleOfAhnQirajHelpers::TWINS_STATIONS[0].station.GetPositionX(),
++              TempleOfAhnQirajHelpers::TWINS_STATIONS[0].station.GetPositionY(),
++              TempleOfAhnQirajHelpers::TWINS_STATIONS[1].station.GetPositionX(),
++              TempleOfAhnQirajHelpers::TWINS_STATIONS[1].station.GetPositionY(),
++              TempleOfAhnQirajHelpers::TWINS_STATIONS[0].station.GetExactDist2d(
++                  TempleOfAhnQirajHelpers::TWINS_STATIONS[1].station));
++    if constexpr (TempleOfAhnQirajHelpers::TWINS_STATIONS_PROVISIONAL)
++        LOG_WARN("playerbots", "[Aq40Twins] stations A/B are PROVISIONAL (unprobed placeholder geometry): the Twin "
++                               "Emperors strategy is INERT until they are authored with tools/aq40-twins-stations.py");
++
++    LOG_DEBUG("playerbots", "[Aq40Huhuran] strategy loaded: huhuran={} npc={} park=({:.1f},{:.1f})",
++              TempleOfAhnQirajHelpers::AQT_DATA_HUHURAN,
++              TempleOfAhnQirajHelpers::NPC_HUHURAN,
++              TempleOfAhnQirajHelpers::HUHURAN_PARK.GetPositionX(),
++              TempleOfAhnQirajHelpers::HUHURAN_PARK.GetPositionY());
++    if constexpr (TempleOfAhnQirajHelpers::HUHURAN_STATIONS_PROVISIONAL)
++        LOG_WARN("playerbots", "[Aq40Huhuran] park/MT stations are PROVISIONAL (patrol centroid): the Huhuran "
++                               "strategy is INERT (only the Wyvern Sting dispel rule runs) until they are authored "
++                               "with tools/aq40-huhuran-stations.py");
++}
++
++void Aq40Overlay::InitMultipliers(PlayerbotAI* botAI, std::vector<Multiplier*>& multipliers)
++{
++    // Upstream's actions for our three bosses (and its shared AQ40 actions inside our encounters) never run.
++    multipliers.push_back(new Aq40OverlayUpstreamVetoMultiplier(botAI));
++    // ALL THREE ship together. Shipping the target-hold veto later cost the first attempt four revisions, and the
++    // threat multiplier is what enforces hold-fire (ruling R8).
++    multipliers.push_back(new TwinEmperorsMovementMultiplier(botAI));
++    multipliers.push_back(new TwinEmperorsTargetHoldMultiplier(botAI));
++    multipliers.push_back(new TwinEmperorsThreatMultiplier(botAI));
++    multipliers.push_back(new Aq40CthunMovementMultiplier(botAI));
++    multipliers.push_back(new Aq40CthunTargetHoldMultiplier(botAI));
++    multipliers.push_back(new Aq40CthunCastSafetyMultiplier(botAI));
++    // ---- Huhuran ----
++    multipliers.push_back(new Aq40HuhuranMovementMultiplier(botAI));
++    multipliers.push_back(new Aq40HuhuranTargetHoldMultiplier(botAI));
++    multipliers.push_back(new Aq40HuhuranTauntMultiplier(botAI));
++    multipliers.push_back(new Aq40HuhuranThreatMultiplier(botAI));
++    multipliers.push_back(new Aq40HuhuranCooldownHoldMultiplier(botAI));
++}
+diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Overlay.h b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Overlay.h
+new file mode 100644
+index 0000000..ab3ad33
+--- /dev/null
++++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Overlay.h
+@@ -0,0 +1,33 @@
++/*
++ * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
++ * information; released under GNU GPL v2 license, redistribute/modify under version 2 of the License,
++ * or (at your option) any later version.
++ */
++
++#ifndef PLAYERBOTS_AQ40OVERLAY_H
++#define PLAYERBOTS_AQ40OVERLAY_H
++
++#include <vector>
++
++class Multiplier;
++class Player;
++class PlayerbotAI;
++class TriggerNode;
++
++// Overlay patch 0016: our Twin Emperors v2, Princess Huhuran and C'Thun strategies (all three dev-killed before
++// upstream shipped its own AQ40 strategy). They run inside upstream's "aq40" strategy: RaidAq40Strategy appends
++// these triggers and multipliers. Upstream keeps Skeram, Bug Trio, Sartura, Fankriss, Viscidus and Ouro.
++namespace Aq40Overlay
++{
++
++// True while an encounter the overlay owns is IN_PROGRESS. Upstream's Aq40EncounterMultiplier and
++// RaidAq40Strategy::AppendTargetExclusions stand aside while it holds, and Aq40OverlayUpstreamVetoMultiplier vetoes
++// every upstream AQ40 action, so the two strategies never fight over a bot.
++bool OwnsEncounter(Player* bot);
++
++void InitTriggers(std::vector<TriggerNode*>& triggers);
++void InitMultipliers(PlayerbotAI* botAI, std::vector<Multiplier*>& multipliers);
++
++}  // namespace Aq40Overlay
++
++#endif
+diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayActionContext.h b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayActionContext.h
+new file mode 100644
+index 0000000..364573b
+--- /dev/null
++++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayActionContext.h
 @@ -0,0 +1,87 @@
 +/*
 + * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
@@ -10,49 +597,49 @@ index 0000000..eb3fc10
 + * or (at your option) any later version.
 + */
 +
-+#ifndef PLAYERBOTS_AQ40ACTIONCONTEXT_H
-+#define PLAYERBOTS_AQ40ACTIONCONTEXT_H
++#ifndef PLAYERBOTS_AQ40OVERLAYACTIONCONTEXT_H
++#define PLAYERBOTS_AQ40OVERLAYACTIONCONTEXT_H
 +
-+#include "Aq40Actions.h"
++#include "Aq40OverlayActions.h"
 +#include "NamedObjectContext.h"
 +
-+class RaidAq40ActionContext : public NamedObjectContext<Action>
++class RaidAq40OverlayActionContext : public NamedObjectContext<Action>
 +{
 +public:
-+    RaidAq40ActionContext()
++    RaidAq40OverlayActionContext()
 +    {
-+        creators["aq40 twins erase trackers"] = &RaidAq40ActionContext::erase_trackers;
-+        creators["aq40 twins clear explode"] = &RaidAq40ActionContext::clear_explode;
-+        creators["aq40 twins clear blizzard"] = &RaidAq40ActionContext::clear_blizzard;
-+        creators["aq40 twins clear burst"] = &RaidAq40ActionContext::clear_burst;
-+        creators["aq40 twins focus target"] = &RaidAq40ActionContext::focus_target;
-+        creators["aq40 twins landing clear"] = &RaidAq40ActionContext::landing_clear;
-+        creators["aq40 twins victim hold"] = &RaidAq40ActionContext::victim_hold;
-+        creators["aq40 twins hold station"] = &RaidAq40ActionContext::hold_station;
-+        creators["aq40 twins hold spot"] = &RaidAq40ActionContext::hold_spot;
-+        creators["aq40 twins warlock tank"] = &RaidAq40ActionContext::warlock_tank;
-+        creators["aq40 twins threat hold"] = &RaidAq40ActionContext::twins_threat_hold;
-+        creators["aq40 twins direct pets"] = &RaidAq40ActionContext::direct_pets;
-+        creators["aq40 twins stage"] = &RaidAq40ActionContext::twins_stage;
-+        creators["aq40 twins pull"] = &RaidAq40ActionContext::twins_pull;
-+        creators["aq40 twins tank heal"] = &RaidAq40ActionContext::twins_tank_heal;
-+        creators["aq40 cthun erase trackers"] = &RaidAq40ActionContext::cthun_erase_trackers;
-+        creators["aq40 cthun exit stomach"] = &RaidAq40ActionContext::cthun_exit_stomach;
-+        creators["aq40 cthun dismount"] = &RaidAq40ActionContext::cthun_dismount;
-+        creators["aq40 cthun drop to floor"] = &RaidAq40ActionContext::cthun_drop_to_floor;
-+        creators["aq40 cthun stomach close in"] = &RaidAq40ActionContext::cthun_stomach_close_in;
-+        creators["aq40 cthun dodge glare"] = &RaidAq40ActionContext::cthun_dodge_glare;
-+        creators["aq40 cthun clear beam"] = &RaidAq40ActionContext::cthun_clear_beam;
-+        creators["aq40 cthun run to far side"] = &RaidAq40ActionContext::cthun_run_to_far_side;
-+        creators["aq40 cthun focus target"] = &RaidAq40ActionContext::cthun_focus_target;
-+        creators["aq40 cthun form up"] = &RaidAq40ActionContext::cthun_form_up;
-+        creators["aq40 huhuran erase trackers"] = &RaidAq40ActionContext::huhuran_erase_trackers;
-+        creators["aq40 huhuran park boss"] = &RaidAq40ActionContext::huhuran_park_boss;
-+        creators["aq40 huhuran off tank engage"] = &RaidAq40ActionContext::huhuran_off_tank_engage;
-+        creators["aq40 huhuran hold spot"] = &RaidAq40ActionContext::huhuran_hold_spot;
-+        creators["aq40 huhuran threat hold"] = &RaidAq40ActionContext::huhuran_threat_hold;
-+        creators["aq40 huhuran tank heal"] = &RaidAq40ActionContext::huhuran_tank_heal;
-+        creators["aq40 huhuran mt berserk defensive"] = &RaidAq40ActionContext::huhuran_mt_berserk_defensive;
++        creators["aq40 twins erase trackers"] = &RaidAq40OverlayActionContext::erase_trackers;
++        creators["aq40 twins clear explode"] = &RaidAq40OverlayActionContext::clear_explode;
++        creators["aq40 twins clear blizzard"] = &RaidAq40OverlayActionContext::clear_blizzard;
++        creators["aq40 twins clear burst"] = &RaidAq40OverlayActionContext::clear_burst;
++        creators["aq40 twins focus target"] = &RaidAq40OverlayActionContext::focus_target;
++        creators["aq40 twins landing clear"] = &RaidAq40OverlayActionContext::landing_clear;
++        creators["aq40 twins victim hold"] = &RaidAq40OverlayActionContext::victim_hold;
++        creators["aq40 twins hold station"] = &RaidAq40OverlayActionContext::hold_station;
++        creators["aq40 twins hold spot"] = &RaidAq40OverlayActionContext::hold_spot;
++        creators["aq40 twins warlock tank"] = &RaidAq40OverlayActionContext::warlock_tank;
++        creators["aq40 twins threat hold"] = &RaidAq40OverlayActionContext::twins_threat_hold;
++        creators["aq40 twins direct pets"] = &RaidAq40OverlayActionContext::direct_pets;
++        creators["aq40 twins stage"] = &RaidAq40OverlayActionContext::twins_stage;
++        creators["aq40 twins pull"] = &RaidAq40OverlayActionContext::twins_pull;
++        creators["aq40 twins tank heal"] = &RaidAq40OverlayActionContext::twins_tank_heal;
++        creators["aq40 cthun erase trackers"] = &RaidAq40OverlayActionContext::cthun_erase_trackers;
++        creators["aq40 cthun exit stomach"] = &RaidAq40OverlayActionContext::cthun_exit_stomach;
++        creators["aq40 cthun dismount"] = &RaidAq40OverlayActionContext::cthun_dismount;
++        creators["aq40 cthun drop to floor"] = &RaidAq40OverlayActionContext::cthun_drop_to_floor;
++        creators["aq40 cthun stomach close in"] = &RaidAq40OverlayActionContext::cthun_stomach_close_in;
++        creators["aq40 cthun dodge glare"] = &RaidAq40OverlayActionContext::cthun_dodge_glare;
++        creators["aq40 cthun clear beam"] = &RaidAq40OverlayActionContext::cthun_clear_beam;
++        creators["aq40 cthun run to far side"] = &RaidAq40OverlayActionContext::cthun_run_to_far_side;
++        creators["aq40 cthun focus target"] = &RaidAq40OverlayActionContext::cthun_focus_target;
++        creators["aq40 cthun form up"] = &RaidAq40OverlayActionContext::cthun_form_up;
++        creators["aq40 huhuran erase trackers"] = &RaidAq40OverlayActionContext::huhuran_erase_trackers;
++        creators["aq40 huhuran park boss"] = &RaidAq40OverlayActionContext::huhuran_park_boss;
++        creators["aq40 huhuran off tank engage"] = &RaidAq40OverlayActionContext::huhuran_off_tank_engage;
++        creators["aq40 huhuran hold spot"] = &RaidAq40OverlayActionContext::huhuran_hold_spot;
++        creators["aq40 huhuran threat hold"] = &RaidAq40OverlayActionContext::huhuran_threat_hold;
++        creators["aq40 huhuran tank heal"] = &RaidAq40OverlayActionContext::huhuran_tank_heal;
++        creators["aq40 huhuran mt berserk defensive"] = &RaidAq40OverlayActionContext::huhuran_mt_berserk_defensive;
 +    }
 +
 +private:
@@ -91,11 +678,11 @@ index 0000000..eb3fc10
 +};
 +
 +#endif
-diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Actions.h b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Actions.h
+diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayActions.h b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayActions.h
 new file mode 100644
-index 0000000..253242e
+index 0000000..307dcdb
 --- /dev/null
-+++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Actions.h
++++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayActions.h
 @@ -0,0 +1,276 @@
 +/*
 + * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
@@ -103,8 +690,8 @@ index 0000000..253242e
 + * or (at your option) any later version.
 + */
 +
-+#ifndef PLAYERBOTS_AQ40ACTIONS_H
-+#define PLAYERBOTS_AQ40ACTIONS_H
++#ifndef PLAYERBOTS_AQ40OVERLAYACTIONS_H
++#define PLAYERBOTS_AQ40OVERLAYACTIONS_H
 +
 +#include "Action.h"
 +#include "AttackAction.h"
@@ -373,11 +960,11 @@ index 0000000..253242e
 +};
 +
 +#endif
-diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Actions_Cthun.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Actions_Cthun.cpp
+diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayActions_Cthun.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayActions_Cthun.cpp
 new file mode 100644
-index 0000000..623869d
+index 0000000..47775d5
 --- /dev/null
-+++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Actions_Cthun.cpp
++++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayActions_Cthun.cpp
 @@ -0,0 +1,237 @@
 +/*
 + * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
@@ -385,10 +972,10 @@ index 0000000..623869d
 + * or (at your option) any later version.
 + */
 +
-+#include "Aq40Actions.h"
++#include "Aq40OverlayActions.h"
 +
-+#include "Aq40CthunHelpers.h"
-+#include "Aq40Helpers.h"
++#include "Aq40OverlayCthunHelpers.h"
++#include "Aq40OverlayHelpers.h"
 +#include "MotionMaster.h"
 +#include "Opcodes.h"
 +#include "Playerbots.h"
@@ -616,11 +1203,11 @@ index 0000000..623869d
 +        LOG_DEBUG("playerbots", "[Aq40Cthun] {} form up move refused, dist {:.0f}", bot->GetName(), dist);
 +    return false;
 +}
-diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Actions_Huhuran.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Actions_Huhuran.cpp
+diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayActions_Huhuran.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayActions_Huhuran.cpp
 new file mode 100644
-index 0000000..d83577c
+index 0000000..fe3aa4b
 --- /dev/null
-+++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Actions_Huhuran.cpp
++++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayActions_Huhuran.cpp
 @@ -0,0 +1,296 @@
 +/*
 + * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
@@ -631,11 +1218,11 @@ index 0000000..d83577c
 +// Princess Huhuran actions (overlay patch 0016). Spec:
 +// docs/superpowers/specs/2026-10-20-playerbot-aq40-huhuran-design.md (overlay repo), §4.2-4.3.
 +
-+#include "Aq40Actions.h"
++#include "Aq40OverlayActions.h"
 +
 +#include <cmath>
 +
-+#include "Aq40Helpers.h"
++#include "Aq40OverlayHelpers.h"
 +#include "PathGenerator.h"
 +#include "Playerbots.h"
 +#include "Timer.h"
@@ -918,11 +1505,11 @@ index 0000000..d83577c
 +              bot->GetHealthPct());
 +    return true;
 +}
-diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Actions_Twins.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Actions_Twins.cpp
+diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayActions_Twins.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayActions_Twins.cpp
 new file mode 100644
-index 0000000..4d4dfbc
+index 0000000..37468de
 --- /dev/null
-+++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Actions_Twins.cpp
++++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayActions_Twins.cpp
 @@ -0,0 +1,624 @@
 +/*
 + * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
@@ -936,11 +1523,11 @@ index 0000000..4d4dfbc
 +// Revision 4 §13.3: every MoveTo the strategy issues (hold spot, stage, hold station, landing clear, victim hold) goes
 +// through TwinsBerthed, which routes it round a 14 y circle around Vek'lor; arrival tests stay on the real destination.
 +
-+#include "Aq40Actions.h"
++#include "Aq40OverlayActions.h"
 +
 +#include <vector>
 +
-+#include "Aq40Helpers.h"
++#include "Aq40OverlayHelpers.h"
 +#include "CharmInfo.h"
 +#include "Creature.h"
 +#include "CreatureAI.h"
@@ -1548,20 +2135,20 @@ index 0000000..4d4dfbc
 +    TwinsCountTankHeal(bot);
 +    return true;
 +}
-diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40CthunHelpers.h b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40CthunHelpers.h
+diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayCthunHelpers.h b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayCthunHelpers.h
 new file mode 100644
-index 0000000..dccad2b
+index 0000000..57295ca
 --- /dev/null
-+++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40CthunHelpers.h
-@@ -0,0 +1,227 @@
++++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayCthunHelpers.h
+@@ -0,0 +1,228 @@
 +/*
 + * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
 + * information; released under GNU GPL v2 license, redistribute/modify under version 2 of the License,
 + * or (at your option) any later version.
 + */
 +
-+#ifndef PLAYERBOTS_AQ40CTHUNHELPERS_H
-+#define PLAYERBOTS_AQ40CTHUNHELPERS_H
++#ifndef PLAYERBOTS_AQ40OVERLAYCTHUNHELPERS_H
++#define PLAYERBOTS_AQ40OVERLAYCTHUNHELPERS_H
 +
 +#include <cmath>
 +#include <string>
@@ -1579,8 +2166,9 @@ index 0000000..dccad2b
 +
 +// InstanceScript data ids from temple_of_ahnqiraj.h (script-local, so hardcoded; printed at strategy
 +// load so a drift shows in the log rather than as a silently dead encounter gate). The Eye and the
-+// body are both BossAI(creature, DATA_CTHUN): one boss slot, IN_PROGRESS across both phases.
-+constexpr uint32 AQT_DATA_CTHUN = 9;
++// body are both BossAI(creature, DATA_CTHUN): one boss slot, IN_PROGRESS across both phases. 8 since core
++// 6b2f84d0 (boss ids follow DungeonEncounter.dbc order); DATA_EYE_OF_CTHUN did not move.
++constexpr uint32 AQT_DATA_CTHUN = 8;
 +constexpr uint32 AQT_DATA_EYE_OF_CTHUN = 18;
 +
 +constexpr uint32 NPC_CTHUN_CLAW_TENTACLE = 15725;
@@ -1781,11 +2369,11 @@ index 0000000..dccad2b
 +}  // namespace TempleOfAhnQirajHelpers
 +
 +#endif
-diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Helpers.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Helpers.cpp
+diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayHelpers.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayHelpers.cpp
 new file mode 100644
-index 0000000..63aee28
+index 0000000..81f4140
 --- /dev/null
-+++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Helpers.cpp
++++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayHelpers.cpp
 @@ -0,0 +1,2915 @@
 +/*
 + * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
@@ -1796,7 +2384,7 @@ index 0000000..63aee28
 +// Twin Emperors helper layer (overlay patch 0016). Spec (overlay repo):
 +// docs/superpowers/specs/2026-10-22-playerbot-aq40-twin-emperors-v2-design.md. Pure rules: Aq40TwinsRules.h.
 +
-+#include "Aq40Helpers.h"
++#include "Aq40OverlayHelpers.h"
 +
 +#include <algorithm>
 +#include <atomic>
@@ -4702,20 +5290,20 @@ index 0000000..63aee28
 +}
 +
 +}  // namespace TempleOfAhnQirajHelpers
-diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Helpers.h b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Helpers.h
+diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayHelpers.h b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayHelpers.h
 new file mode 100644
-index 0000000..4022aad
+index 0000000..cfbe05e
 --- /dev/null
-+++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Helpers.h
-@@ -0,0 +1,693 @@
++++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayHelpers.h
+@@ -0,0 +1,695 @@
 +/*
 + * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
 + * information; released under GNU GPL v2 license, redistribute/modify under version 2 of the License,
 + * or (at your option) any later version.
 + */
 +
-+#ifndef PLAYERBOTS_AQ40HELPERS_H
-+#define PLAYERBOTS_AQ40HELPERS_H
++#ifndef PLAYERBOTS_AQ40OVERLAYHELPERS_H
++#define PLAYERBOTS_AQ40OVERLAYHELPERS_H
 +
 +
 +#include <cmath>
@@ -4738,8 +5326,9 @@ index 0000000..4022aad
 +
 +// InstanceScript data ids from src/server/scripts/Kalimdor/TempleOfAhnQiraj/temple_of_ahnqiraj.h.
 +// Hardcoded because a module cannot include a script-local header; the startup log line prints
-+// them so a drift shows up in game rather than as a silently dead encounter gate.
-+constexpr uint32 AQT_DATA_TWIN_EMPERORS = 7;
++// them so a drift shows up in game rather than as a silently dead encounter gate. Core 6b2f84d0 (2026-11-12)
++// renumbered the boss ids to DungeonEncounter.dbc order, one lower each (Huhuran 6->5, Twins 7->6, C'Thun 9->8).
++constexpr uint32 AQT_DATA_TWIN_EMPERORS = 6;
 +constexpr uint32 AQT_DATA_VEKLOR = 15;
 +constexpr uint32 AQT_DATA_VEKNILASH = 16;
 +
@@ -5246,8 +5835,9 @@ index 0000000..4022aad
 +// Aq40HuhuranRules.h). Melee and tanks are not slotted.
 +// =============================================================================================
 +
-+// temple_of_ahnqiraj.h DATA_HUHURAN / NPC_HUHURAN (mirrored: script headers are not includable).
-+constexpr uint32 AQT_DATA_HUHURAN = 6;
++// temple_of_ahnqiraj.h DATA_HUHURAN / NPC_HUHURAN (mirrored: script headers are not includable; 5 since core
++// 6b2f84d0).
++constexpr uint32 AQT_DATA_HUHURAN = 5;
 +constexpr uint32 NPC_HUHURAN = 15509;
 +
 +constexpr uint32 SPELL_HUHURAN_WYVERN_STING = 26180;    // 12s stun; 26233 damage when it is removed
@@ -5401,11 +5991,11 @@ index 0000000..4022aad
 +}  // namespace TempleOfAhnQirajHelpers
 +
 +#endif
-diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Helpers_Cthun.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Helpers_Cthun.cpp
+diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayHelpers_Cthun.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayHelpers_Cthun.cpp
 new file mode 100644
-index 0000000..22e15e4
+index 0000000..a78d430
 --- /dev/null
-+++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Helpers_Cthun.cpp
++++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayHelpers_Cthun.cpp
 @@ -0,0 +1,1205 @@
 +/*
 + * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
@@ -5413,7 +6003,7 @@ index 0000000..22e15e4
 + * or (at your option) any later version.
 + */
 +
-+#include "Aq40CthunHelpers.h"
++#include "Aq40OverlayCthunHelpers.h"
 +
 +#include <algorithm>
 +#include <list>
@@ -5421,7 +6011,7 @@ index 0000000..22e15e4
 +#include <unordered_map>
 +#include <vector>
 +
-+#include "Aq40Helpers.h"
++#include "Aq40OverlayHelpers.h"
 +#include "Creature.h"
 +#include "Group.h"
 +#include "InstanceScript.h"
@@ -6612,11 +7202,11 @@ index 0000000..22e15e4
 +}
 +
 +}  // namespace TempleOfAhnQirajHelpers
-diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Helpers_Huhuran.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Helpers_Huhuran.cpp
+diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayHelpers_Huhuran.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayHelpers_Huhuran.cpp
 new file mode 100644
-index 0000000..123bc62
+index 0000000..c7c6fd8
 --- /dev/null
-+++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Helpers_Huhuran.cpp
++++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayHelpers_Huhuran.cpp
 @@ -0,0 +1,887 @@
 +/*
 + * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
@@ -6636,7 +7226,7 @@ index 0000000..123bc62
 +#include <utility>
 +#include <vector>
 +
-+#include "Aq40Helpers.h"
++#include "Aq40OverlayHelpers.h"
 +#include "Creature.h"
 +#include "Group.h"
 +#include "InstanceScript.h"
@@ -7505,282 +8095,25 @@ index 0000000..123bc62
 +}
 +
 +}  // namespace TempleOfAhnQirajHelpers
-diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40HuhuranRules.h b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40HuhuranRules.h
+diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayMultipliers.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayMultipliers.cpp
 new file mode 100644
-index 0000000..1aff568
+index 0000000..74992fd
 --- /dev/null
-+++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40HuhuranRules.h
-@@ -0,0 +1,253 @@
++++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayMultipliers.cpp
+@@ -0,0 +1,212 @@
 +/*
 + * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
 + * information; released under GNU GPL v2 license, redistribute/modify under version 2 of the License,
 + * or (at your option) any later version.
 + */
 +
-+// Pure rules for AQ40 Princess Huhuran (overlay patch 0016). Deliberately free of core and
-+// playerbots includes so tests/test_aq40_huhuran_rules.cpp builds it standalone.
-+// Spec: docs/superpowers/specs/2026-10-20-playerbot-aq40-huhuran-design.md (overlay repo).
-+
-+#ifndef PLAYERBOTS_AQ40HUHURANRULES_H
-+#define PLAYERBOTS_AQ40HUHURANRULES_H
-+
-+#include <algorithm>
-+#include <cmath>
-+#include <cstdint>
-+#include <utility>
-+#include <vector>
-+
-+namespace Aq40HuhuranRules
-+{
-+    struct Pt
-+    {
-+        float x;
-+        float y;
-+    };
-+
-+    constexpr float PI_F = 3.14159265358979f;
-+
-+    // Ring radii, both centred on the park spot P (spec §4.3).
-+    constexpr float RANGED_RADIUS = 17.0f;   // inner ring: ranged DPS bots
-+    constexpr float HEALER_RADIUS = 32.0f;   // outer ring: healer bots
-+    // Noxious Poison splash reach (spec §4.3 constraint 1).
-+    constexpr float SPLASH_REACH = 16.5f;
-+
-+    // Parking (spec §4.2, rev 2 §7.2 #3). Hysteresis: parked at <= 6 y, re-park once she is beyond 8 y.
-+    constexpr float PARKED_RADIUS = 6.0f;
-+    constexpr float REPARK_RADIUS = 8.0f;
-+    // A bot counts as on its spot within this distance (spec §4.3).
-+    constexpr float SLOT_TOLERANCE = 1.5f;
-+
-+    // Opener hold fails open after 45 s (rev 2, spec §7.2 #1).
-+    constexpr uint32_t OPENER_FAILOPEN_MS = 45000;
-+
-+    // Rev 3 (spec §8.2 #2): a warrior MT's Last Stand goes off once below this HP % during Berserk.
-+    constexpr float LAST_STAND_HP_PCT = 50.0f;
-+    // Rev 3 (spec §8.2 #4): the one-time healer mana refill only within this long of the first Berserk tick seen
-+    // in the instance (the Nefarian landing-refill window), so a healer revived later is not refilled.
-+    constexpr uint32_t MANA_REFILL_WINDOW_MS = 5000;
-+
-+    // spell_huhuran_poison_bolt truncates to the 15 nearest players (spec §1 / §4.6).
-+    constexpr uint32_t BOLT_TARGETS = 15;
-+    // [Aq40Huhuran] diag cadence (spec §4.6).
-+    constexpr uint32_t DIAG_INTERVAL_MS = 5000;
-+
-+    // Spot `rank` of `count` evenly spaced on the ring (spec §4.3). Requires rank < count.
-+    inline Pt RingSpot(Pt centre, float radius, uint32_t count, uint32_t rank, float refBearing)
-+    {
-+        float const a = refBearing + 2.0f * PI_F * (static_cast<float>(rank) + 0.5f) / static_cast<float>(count);
-+        return Pt{centre.x + radius * std::cos(a), centre.y + radius * std::sin(a)};
-+    }
-+
-+    // How many of `others` lie within `reach` of `victim` (Noxious Poison splash, spec §4.3).
-+    inline uint32_t PointsWithin(Pt victim, std::vector<Pt> const& others, float reach)
-+    {
-+        uint32_t n = 0;
-+        for (Pt const& p : others)
-+        {
-+            float const dx = p.x - victim.x;
-+            float const dy = p.y - victim.y;
-+            if (std::sqrt(dx * dx + dy * dy) <= reach)
-+                ++n;
-+        }
-+        return n;
-+    }
-+
-+    // Non-tank bots hold fire until she has been parked once this attempt, failing open (rev 2, spec §7.2 #1).
-+    // The first pull showed why "until her victim is a tank" was not enough: a backpedalling MT builds almost
-+    // no threat, so full DPS out-threatened it mid-drag and she never reached P.
-+    inline bool HoldFireOnHuhuran(bool everParked, uint32_t msSinceEngage)
-+    {
-+        return !everParked && msSinceEngage < OPENER_FAILOPEN_MS;
-+    }
-+
-+    // Threat discipline after the hold (rev 2, spec §7.2 #2), mirroring BWL's BwlThreatBlocked /
-+    // BWL_THREAT_* (copied, not called). The denominator comes from ThreatDenominator below.
-+    constexpr float THREAT_LIMIT = 0.80f;       // DPS: veto threat-generating actions at/above this (with headroom)
-+    constexpr float THREAT_STOP = 0.90f;        // DPS: hard-stop a running auto-attack/auto-shot at/above this
-+    // Off-tanks (rev 3, spec §8.2 #3): up to the MT's threat, so they out-threaten uncapped heal threat. She only
-+    // switches victim above 110 % in melee, so 1.05 still never takes her off a living MT.
-+    constexpr float OFFTANK_THREAT_LIMIT = 1.00f;
-+    constexpr float OFFTANK_THREAT_STOP = 1.05f;
-+    // A ratio checked before a cast does not bound that cast's own threat: ~one big level-60 crit.
-+    constexpr float THREAT_HEADROOM = 1500.0f;
-+
-+    // Threat order MT > backup > DPS (fix round 1, R11; mirrors BwlNefarianRules::ThreatRatio's role split).
-+    // The MT is never capped. An off-tank is capped against the MT. Everyone else (DPS) is capped against the
-+    // top living off-tank (highest threat of a living role tank other than the MT) when it has threat on her,
-+    // else against the MT - so when the MT dies she turns to an off-tank, not a DPS. 0 = no cap.
-+    enum class ThreatRole
-+    {
-+        MainTank,
-+        OffTank,
-+        Other
-+    };
-+
-+    // Rev 5 §10.3 "DPS unload in Berserk": once she is berserk, DPS (Other) are capped against the MT's threat
-+    // with NO headroom (ratios below). By Berserk the MT holds ~90 s of threat, so in practice DPS are uncapped;
-+    // she switches only above 110 % (melee) / 130 % (range), so she is never pulled off the MT. Off-tanks and
-+    // healers are unchanged.
-+    // Fix round 1 (R14): in Berserk the order stays MT > off-tank > DPS, all against the MT with no headroom:
-+    // off-tanks 1.05 / 1.08, DPS 1.00 / 1.03 - every one under her 110 % melee switch.
-+    constexpr float BERSERK_DPS_THREAT_LIMIT = 1.00f;
-+    constexpr float BERSERK_DPS_THREAT_STOP = 1.03f;
-+    constexpr float BERSERK_OFFTANK_THREAT_LIMIT = 1.05f;
-+    constexpr float BERSERK_OFFTANK_THREAT_STOP = 1.08f;
-+
-+    inline float ThreatDenominator(ThreatRole role, float mtThreat, float backupThreat, bool berserk = false)
-+    {
-+        if (role == ThreatRole::MainTank)
-+            return 0.0f;
-+        if (role == ThreatRole::Other && backupThreat > 0.0f && !berserk)
-+            return backupThreat;
-+        return mtThreat > 0.0f ? mtThreat : 0.0f;
-+    }
-+
-+    // Per-role ratios: off-tanks 1.00 / 1.05 of the MT (rev 3), everyone else 0.80 / 0.90 of the top off-tank.
-+    inline float ThreatLimit(ThreatRole role, bool berserk = false)
-+    {
-+        if (role == ThreatRole::OffTank)
-+            return berserk ? BERSERK_OFFTANK_THREAT_LIMIT : OFFTANK_THREAT_LIMIT;
-+        return (role == ThreatRole::Other && berserk) ? BERSERK_DPS_THREAT_LIMIT : THREAT_LIMIT;
-+    }
-+    inline float ThreatStop(ThreatRole role, bool berserk = false)
-+    {
-+        if (role == ThreatRole::OffTank)
-+            return berserk ? BERSERK_OFFTANK_THREAT_STOP : OFFTANK_THREAT_STOP;
-+        return (role == ThreatRole::Other && berserk) ? BERSERK_DPS_THREAT_STOP : THREAT_STOP;
-+    }
-+    // The veto's absolute headroom: none for berserk off-tanks and DPS (§10.3, R14), THREAT_HEADROOM otherwise.
-+    inline float ThreatHeadroom(ThreatRole role, bool berserk = false)
-+    {
-+        return ((role == ThreatRole::Other || role == ThreatRole::OffTank) && berserk) ? 0.0f : THREAT_HEADROOM;
-+    }
-+
-+    // The veto gate: own + THREAT_HEADROOM >= limit(role) x denom. No cap when the denominator is 0 (and the MT,
-+    // whose denominator is always 0, is never capped).
-+    inline bool ThreatVetoed(ThreatRole role, float own, float denom, bool berserk = false)
-+    {
-+        return denom > 0.0f && own + ThreatHeadroom(role, berserk) >= ThreatLimit(role, berserk) * denom;
-+    }
-+
-+    // The hard stop, on the plain ratio (no headroom). No cap when the denominator is 0.
-+    inline bool ThreatHardStop(ThreatRole role, float own, float denom, bool berserk = false)
-+    {
-+        return denom > 0.0f && own >= ThreatStop(role, berserk) * denom;
-+    }
-+
-+    // Off-tanks stack on the MT's side (rev 2, spec §7.2 #3): her position + (her combat reach + 1.5 y) along
-+    // her -> MT, rotated +20, -20, +40, -40 ... deg by off-tank rank. When the MT dies she turns to a body
-+    // standing where the MT stood, so she barely moves off P.
-+    constexpr float OFFTANK_REACH_EXTRA = 1.5f;
-+    constexpr float OFFTANK_BEARING_STEP = 20.0f * PI_F / 180.0f;
-+    // An off-tank counts as on its spot within this distance.
-+    constexpr float OFFTANK_SPOT_TOLERANCE = 2.0f;
-+
-+    inline float OffTankBearingOffset(uint32_t rank)
-+    {
-+        float const magnitude = static_cast<float>(rank / 2 + 1) * OFFTANK_BEARING_STEP;
-+        return (rank % 2 == 0) ? magnitude : -magnitude;
-+    }
-+
-+    inline Pt OffTankSpot(Pt boss, Pt mt, float bossCombatReach, uint32_t rank)
-+    {
-+        float const dx = mt.x - boss.x;
-+        float const dy = mt.y - boss.y;
-+        // The MT on top of her has no bearing: use 0 rather than atan2(0, 0)'s platform-defined sign games.
-+        float const base = (dx * dx + dy * dy) > 1e-6f ? std::atan2(dy, dx) : 0.0f;
-+        float const a = base + OffTankBearingOffset(rank);
-+        float const r = bossCombatReach + OFFTANK_REACH_EXTRA;
-+        return Pt{boss.x + r * std::cos(a), boss.y + r * std::sin(a)};
-+    }
-+
-+    // Healer tank priority in Berserk (rev 2, spec §7.2 #4): ceil(n / 2) of the n living healer bots are tank
-+    // healers - the ones NEAREST the MT (fix round 1, R12). The first ceil(n/2) by ring rank was a contiguous
-+    // arc that could sit on the far side of the ring, beyond 40 y of the MT.
-+    inline uint32_t TankHealerCount(uint32_t healers) { return (healers + 1) / 2; }
-+    inline bool IsTankHealer(uint32_t rank, uint32_t healers) { return rank < TankHealerCount(healers); }
-+
-+    struct HealerDist
-+    {
-+        float distToMt;  // 2-D
-+        uint64_t guid;   // tie-break
-+    };
-+    // `self` is a tank healer: among the TankHealerCount(n) nearest the MT, ties by GUID. False when absent.
-+    inline bool IsNearestTankHealer(std::vector<HealerDist> healers, uint64_t self)
-+    {
-+        std::sort(healers.begin(), healers.end(), [](HealerDist const& a, HealerDist const& b)
-+                  { return a.distToMt != b.distToMt ? a.distToMt < b.distToMt : a.guid < b.guid; });
-+        uint32_t const n = static_cast<uint32_t>(healers.size());
-+        for (uint32_t i = 0; i < n; ++i)
-+            if (healers[i].guid == self)
-+                return IsTankHealer(i, n);
-+        return false;
-+    }
-+
-+    // A tank healer heals the MT when it is under TANK_HEAL_PCT, else the lowest-HP% role tank under it.
-+    constexpr float TANK_HEAL_PCT = 90.0f;
-+    struct TankHp
-+    {
-+        bool isMt;
-+        float hpPct;
-+    };
-+    // Index into `tanks` of the tank to heal, or -1 for none.
-+    inline int PickTankHealTarget(std::vector<TankHp> const& tanks)
-+    {
-+        for (size_t i = 0; i < tanks.size(); ++i)
-+            if (tanks[i].isMt && tanks[i].hpPct < TANK_HEAL_PCT)
-+                return static_cast<int>(i);
-+        int best = -1;
-+        for (size_t i = 0; i < tanks.size(); ++i)
-+            if (tanks[i].hpPct < TANK_HEAL_PCT && (best < 0 || tanks[i].hpPct < tanks[static_cast<size_t>(best)].hpPct))
-+                best = static_cast<int>(i);
-+        return best;
-+    }
-+
-+    // Ring spots latch at engage (rev 4, spec §9.2): true from the first view of the attempt, wherever she is.
-+    // Supersedes the 8 y / 30 s-within-20 y rules (§4.3, R8): pull 3's ranged and healers followed the dragging
-+    // MT in a clump and one Noxious Poison hit 35 (8 healers). The MT now drags her into already-formed rings;
-+    // healers are out of the MT's heal range for part of the drag (~15-20 s), an accepted cost. Kept as a rule
-+    // (rather than a bare `true` at the call site) so the latch point stays documented and tested.
-+    inline bool SpotsLatch(bool /*alreadyLatched*/) { return true; }
-+
-+    // Parked hysteresis (spec §4.2): stay parked to REPARK_RADIUS, become parked at PARKED_RADIUS.
-+    inline bool UpdateParked(bool wasParked, float bossDistToPark)
-+    {
-+        return wasParked ? bossDistToPark <= REPARK_RADIUS : bossDistToPark <= PARKED_RADIUS;
-+    }
-+
-+    // Healers among the `n` nearest bodies to her: the predicted Poison Bolt set (spec §4.6).
-+    inline uint32_t HealersAmongNearest(std::vector<std::pair<float, bool>> distIsHealer, uint32_t n)
-+    {
-+        std::sort(distIsHealer.begin(), distIsHealer.end(),
-+                  [](std::pair<float, bool> const& a, std::pair<float, bool> const& b) { return a.first < b.first; });
-+        uint32_t healers = 0;
-+        for (size_t i = 0; i < distIsHealer.size() && i < n; ++i)
-+            if (distIsHealer[i].second)
-+                ++healers;
-+        return healers;
-+    }
-+}
-+
-+#endif
-diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Multipliers.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Multipliers.cpp
-new file mode 100644
-index 0000000..adacb6b
---- /dev/null
-+++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Multipliers.cpp
-@@ -0,0 +1,192 @@
-+/*
-+ * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
-+ * information; released under GNU GPL v2 license, redistribute/modify under version 2 of the License,
-+ * or (at your option) any later version.
-+ */
-+
-+#include "Aq40Multipliers.h"
++#include "Aq40OverlayMultipliers.h"
 +
 +#include <string>
 +
-+#include "Aq40Helpers.h"
++#include "Aq40Actions.h"
++#include "Aq40Overlay.h"
++#include "Aq40OverlayHelpers.h"
 +#include "AttackAction.h"
 +#include "ChooseTargetActions.h"
 +#include "FollowActions.h"
@@ -7795,6 +8128,24 @@ index 0000000..adacb6b
 +namespace
 +{
 +    bool IsTwinsAction(Action* action) { return action->getName().rfind("aq40 twins ", 0) == 0; }
++
++    bool StartsWith(std::string const& name, char const* prefix) { return name.rfind(prefix, 0) == 0; }
++}
++
++float Aq40OverlayUpstreamVetoMultiplier::GetValue(Action* action)
++{
++    // Upstream's AQ40 actions all carry Aq40ActionTag (bar three Fankriss ones); ours never do.
++    if (!action || bot->GetMapId() != AQ40_MAP_ID || !dynamic_cast<Aq40ActionTag*>(action))
++        return 1.0f;
++
++    std::string const name = action->getName();
++    bool const twins = StartsWith(name, "twin emperors ") || StartsWith(name, "emperor vek'");
++    bool const huhuran = StartsWith(name, "princess huhuran ");
++    bool const cthun = StartsWith(name, "c'thun ") || StartsWith(name, "eye of c'thun ");
++    if ((twins && !TWINS_STATIONS_PROVISIONAL) || (huhuran && !HUHURAN_STATIONS_PROVISIONAL) || cthun)
++        return 0.0f;
++
++    return Aq40Overlay::OwnsEncounter(bot) ? 0.0f : 1.0f;
 +}
 +
 +float TwinEmperorsMovementMultiplier::GetValue(Action* action)
@@ -7962,22 +8313,33 @@ index 0000000..adacb6b
 +    Player* const tank = current == view.veklor ? vlTank : vnTank;
 +    return tank ? 0.0f : 1.0f;
 +}
-diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Multipliers.h b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Multipliers.h
+diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayMultipliers.h b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayMultipliers.h
 new file mode 100644
-index 0000000..b8e3747
+index 0000000..34c7ed7
 --- /dev/null
-+++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Multipliers.h
-@@ -0,0 +1,118 @@
++++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayMultipliers.h
+@@ -0,0 +1,129 @@
 +/*
 + * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
 + * information; released under GNU GPL v2 license, redistribute/modify under version 2 of the License,
 + * or (at your option) any later version.
 + */
 +
-+#ifndef PLAYERBOTS_AQ40MULTIPLIERS_H
-+#define PLAYERBOTS_AQ40MULTIPLIERS_H
++#ifndef PLAYERBOTS_AQ40OVERLAYMULTIPLIERS_H
++#define PLAYERBOTS_AQ40OVERLAYMULTIPLIERS_H
 +
 +#include "Multiplier.h"
++
++// Hybrid with upstream's AQ40 strategy (2026-12 bump): returns 0 for every upstream action of the bosses the overlay
++// replaces (Twin Emperors, Princess Huhuran, C'Thun: by action-name family, pre-pull ones included), and for EVERY
++// upstream AQ40 action (Aq40ActionTag) while one of those encounters is IN_PROGRESS, so upstream's shared tracker,
++// taunt, assigned-target and positioning actions never fight ours. The BwlNefarianMultiplier precedent.
++class Aq40OverlayUpstreamVetoMultiplier : public Multiplier
++{
++public:
++    Aq40OverlayUpstreamVetoMultiplier(PlayerbotAI* ai) : Multiplier(ai, "aq40 overlay upstream veto") {}
++    float GetValue(Action* action) override;
++};
 +
 +// Named TwinEmperors*, not Twins*: SWP already defines TwinsMovementMultiplier for the Eredar
 +// Twins and both live in the same binary.
@@ -8086,11 +8448,11 @@ index 0000000..b8e3747
 +};
 +
 +#endif
-diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Multipliers_Cthun.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Multipliers_Cthun.cpp
+diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayMultipliers_Cthun.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayMultipliers_Cthun.cpp
 new file mode 100644
-index 0000000..5aa0787
+index 0000000..3f8d99a
 --- /dev/null
-+++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Multipliers_Cthun.cpp
++++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayMultipliers_Cthun.cpp
 @@ -0,0 +1,127 @@
 +/*
 + * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
@@ -8098,10 +8460,10 @@ index 0000000..5aa0787
 + * or (at your option) any later version.
 + */
 +
-+#include "Aq40Multipliers.h"
++#include "Aq40OverlayMultipliers.h"
 +
-+#include "Aq40CthunHelpers.h"
-+#include "Aq40Helpers.h"
++#include "Aq40OverlayCthunHelpers.h"
++#include "Aq40OverlayHelpers.h"
 +#include "AttackAction.h"
 +#include "CheckMountStateAction.h"
 +#include "ChooseTargetActions.h"
@@ -8219,11 +8581,11 @@ index 0000000..5aa0787
 +        return 0.0f;
 +    return 1.0f;
 +}
-diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Multipliers_Huhuran.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Multipliers_Huhuran.cpp
+diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayMultipliers_Huhuran.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayMultipliers_Huhuran.cpp
 new file mode 100644
-index 0000000..af3fd90
+index 0000000..fa02e65
 --- /dev/null
-+++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Multipliers_Huhuran.cpp
++++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayMultipliers_Huhuran.cpp
 @@ -0,0 +1,210 @@
 +/*
 + * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
@@ -8234,9 +8596,9 @@ index 0000000..af3fd90
 +// Princess Huhuran multipliers (overlay patch 0016). Spec:
 +// docs/superpowers/specs/2026-10-20-playerbot-aq40-huhuran-design.md (overlay repo), §4.2-4.3.
 +
-+#include "Aq40Multipliers.h"
++#include "Aq40OverlayMultipliers.h"
 +
-+#include "Aq40Helpers.h"
++#include "Aq40OverlayHelpers.h"
 +#include "AttackAction.h"
 +#include "ChooseTargetActions.h"
 +#include "EncounterHelpers.h"
@@ -8435,286 +8797,11 @@ index 0000000..af3fd90
 +        return 1.0f;
 +    return 0.0f;
 +}
-diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Strategy.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Strategy.cpp
+diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayTriggerContext.h b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayTriggerContext.h
 new file mode 100644
-index 0000000..498679f
+index 0000000..61f3644
 --- /dev/null
-+++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Strategy.cpp
-@@ -0,0 +1,242 @@
-+/*
-+ * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
-+ * information; released under GNU GPL v2 license, redistribute/modify under version 2 of the License,
-+ * or (at your option) any later version.
-+ */
-+
-+#include "Aq40Strategy.h"
-+
-+#include "Aq40Helpers.h"
-+#include "Aq40CthunHelpers.h"
-+#include "Aq40Multipliers.h"
-+#include "Playerbots.h"
-+
-+// Relevances are set against how OFTEN each competitor fires, not just how urgent it is: an
-+// always-active action starves anything ranked under it. ACTION_RAID is 60, ACTION_EMERGENCY 90.
-+void RaidAq40Strategy::InitTriggers(std::vector<TriggerNode*>& triggers)
-+{
-+    // Housekeeping, and harmless: only fires out of combat with the encounter not running.
-+    triggers.push_back(new TriggerNode("aq40 twins not in combat", {
-+        NextAction("aq40 twins erase trackers", ACTION_EMERGENCY + 11) }));
-+
-+    // ~3000 fire in 15y on a 3s fuse - the only mechanic here with a hard clock.
-+    triggers.push_back(new TriggerNode("aq40 twins in explode radius", {
-+        NextAction("aq40 twins clear explode", ACTION_EMERGENCY + 4) }));
-+
-+    // ~1500 per 2s in 10y plus a -30% slow.
-+    triggers.push_back(new TriggerNode("aq40 twins in blizzard", {
-+        NextAction("aq40 twins clear blizzard", ACTION_EMERGENCY + 3) }));
-+
-+    // Above generic target selection so bots actually switch to a Mutated Bug (+300% health,
-+    // +1800% physical damage, 240s), below the movement emergencies because dying while dutifully
-+    // retargeting is a poor trade.
-+    triggers.push_back(new TriggerNode("aq40 twins wrong target", {
-+        NextAction("aq40 twins focus target", ACTION_EMERGENCY + 1) }));
-+
-+    // ---- v2 (spec 2026-10-22 §5): two fixed sides A/B, a melee tank and a warlock tank per side, one active and
-+    // one waiting for the twin that lands there at the next Twin Teleport. ----
-+
-+    // The 2 s landing window: everyone but the pickup tank (and every pet) leaves both clear radii, so the pickup
-+    // tank is the nearest body when the twin lands (+2000 threat to the nearest). Above the hazard dodges: a lost
-+    // roll means a twin dragged across the room.
-+    triggers.push_back(new TriggerNode("aq40 twins in landing zone", {
-+        NextAction("aq40 twins landing clear", ACTION_EMERGENCY + 6) }));
-+
-+    // Revision 7 §16.1, the universal burst escape: any bot within 12.5 y of a living, non-passive Vek'lor steps out
-+    // to 16 y, every role included. Native combat movement (melee chasing a bug or its target, reach) still walked
-+    // bots into Arcane Burst; the §13.3 berth only routes the strategy's own moves. Below the landing clear, above the
-+    // Explode dodge (+4).
-+    triggers.push_back(new TriggerNode("aq40 twins in burst range", {
-+        NextAction("aq40 twins clear burst", ACTION_EMERGENCY + 5) }));
-+
-+    // Revision 2 §11.2, the no-drag rule: a wrong victim never drags a twin - 12-40 y from Vek'lor, or walk
-+    // Vek'nilash to his side's melee tank. Revision 11 §20.1: while the twins are closer than 100 y, or with no living
-+    // active melee tank, any Vek'nilash victim kites him to the drag station instead. The movement multiplier vetoes
-+    // every other mover for it. Above focus target, so the wrong victim moves before it retargets.
-+    triggers.push_back(new TriggerNode("aq40 twins wrong victim", {
-+        NextAction("aq40 twins victim hold", ACTION_EMERGENCY + 2) }));
-+
-+    // Revision 3 §12.2: while the twins are closer than 100 y the active melee tank kites Vek'nilash back toward the
-+    // authored station farther from Vek'lor; otherwise nobody drags him and his side's anchor follows him.
-+    triggers.push_back(new TriggerNode("aq40 twins boss off station", {
-+        NextAction("aq40 twins hold station", ACTION_RAID + 4) }));
-+
-+    // Healers, waiting tanks, the active warlock and (Revision 3 §12.1) melee in the pre-swap move walk to their owned
-+    // spots, all anchored on the bosses (§12.2) and pushed out of burst range (Revision 9 §18.2). No caster keep-out
-+    // and (Revision 9 §18.1) no ranged arcs: ranged Dps use native reach to range.
-+    triggers.push_back(new TriggerNode("aq40 twins off spot", {
-+        NextAction("aq40 twins hold spot", ACTION_RAID + 3) }));
-+
-+    // The active warlock, wherever it can cast from (ruling R13 F1): Searing Pain by name (Shadow Ward when he is on
-+    // it).
-+    triggers.push_back(new TriggerNode("aq40 twins warlock tank due", {
-+        NextAction("aq40 twins warlock tank", ACTION_RAID + 2) }));
-+
-+    // The hard stop of a running auto-attack / auto-shot / wand on a twin: at 0.90 of its designated active tank's
-+    // threat, or while holding fire (ruling R8). The multiplier's vetoes cannot stop one already running.
-+    triggers.push_back(new TriggerNode("aq40 twins threat hold", {
-+        NextAction("aq40 twins threat hold", ACTION_RAID + 1) }));
-+
-+    // Lowest of the family, so it cannot starve anything (tied with the threat hold, which only fires while the bot
-+    // is attacking; the pet action returns false once the pets are where they belong).
-+    triggers.push_back(new TriggerNode("aq40 twins pet on wrong twin", {
-+        NextAction("aq40 twins direct pets", ACTION_RAID + 1) }));
-+
-+    // Revision 6 §15.1: side tank heals. Bot healers only heal their own subgroup plus the raid's main tank, and the
-+    // warlock tanks sit in healerless subgroups, so each latched healer heals its own side's designated tanks by name.
-+    // Above every stock heal, below the movement holds (Huhuran's Berserk tank heal shape). Tied with the threat hold
-+    // (never active for a healer) and the pet action (a healer's Shadowfiend at most; false once it is placed). Stock
-+    // healing runs whenever no side tank needs it.
-+    triggers.push_back(new TriggerNode("aq40 twins tank heal", {
-+        NextAction("aq40 twins tank heal", ACTION_RAID + 1) }));
-+
-+    // ---- form-up and the pull (spec §5.5, rewritten 2026-10-22). Out of combat only (both need IsTwinsFormUp). ----
-+
-+    // Every bot walks to its staging spot and holds it (follow vetoed); the lowest-guid melee tank whispers the
-+    // master once everyone is on their spot. Same row as hold spot: the two never run at once.
-+    triggers.push_back(new TriggerNode("aq40 twins form up", {
-+        NextAction("aq40 twins stage", ACTION_RAID + 3) }));
-+
-+    // The owner's "twins pull" (a chat-command trigger, named exactly that): only warlock A acts, on S_A. The top of
-+    // the family, so the cast is never queued behind a stage step.
-+    triggers.push_back(new TriggerNode("twins pull", {
-+        NextAction("aq40 twins pull", ACTION_EMERGENCY + 12) }));
-+
-+    // NOTE what is absent: melee DPS movement, except the landing clear, the wrong-victim hold and the pre-swap
-+    // move (Revision 3 §12.1). After a window a melee bot's twin is beside it, and native combat movement engages it.
-+    // Fixed (anchored) spots are for bodies that must be in a known place at the roll: healers and the four
-+    // designated tanks (Revision 9 §18.1: ranged Dps are native too).
-+
-+    // ---- C'Thun ----
-+    // The two encounters never run at once, so relevance values overlapping the Twins ones are fine.
-+
-+    triggers.push_back(new TriggerNode("aq40 cthun not in combat", {
-+        NextAction("aq40 cthun erase trackers", ACTION_EMERGENCY + 11) }));
-+
-+    // Bots cannot fire the client-side exit trigger; this walks them there and sends it.
-+    triggers.push_back(new TriggerNode("aq40 cthun in stomach", {
-+        NextAction("aq40 cthun exit stomach", ACTION_EMERGENCY + 6) }));
-+
-+    // Bots get no client gravity: the swallow and the stomach exit leave them hovering, and a fall's
-+    // FALLING flag never clears (every cast-time spell fails). Teleport down / scrub the flag.
-+    // Bots ride in with a mounted master; once in place they must dismount to fight.
-+    triggers.push_back(new TriggerNode("aq40 cthun mounted in place", {
-+        NextAction("aq40 cthun dismount", ACTION_EMERGENCY + 8) }));
-+
-+    triggers.push_back(new TriggerNode("aq40 cthun stomach airborne", {
-+        NextAction("aq40 cthun drop to floor", ACTION_EMERGENCY + 7) }));
-+
-+    // ~50k per tick, 5y either side of the Eye's facing, unlimited range.
-+    triggers.push_back(new TriggerNode("aq40 cthun in glare path", {
-+        NextAction("aq40 cthun dodge glare", ACTION_EMERGENCY + 5) }));
-+
-+    // Break the Green Beam chain at its source during the 2s cast.
-+    triggers.push_back(new TriggerNode("aq40 cthun near beam target", {
-+        NextAction("aq40 cthun clear beam", ACTION_EMERGENCY + 4) }));
-+
-+    // The Eye's first four beams all go to the puller; it drags them to the far side so the raid
-+    // can spread.
-+    triggers.push_back(new TriggerNode("aq40 cthun opening puller", {
-+        NextAction("aq40 cthun run to far side", ACTION_EMERGENCY + 3) }));
-+
-+    // Stomach: walk into range of the Flesh Tentacle (pathfinding reach fails in there). Below
-+    // "focus target" so the target is chosen first.
-+    triggers.push_back(new TriggerNode("aq40 cthun stomach far from tentacle", {
-+        NextAction("aq40 cthun stomach close in", ACTION_EMERGENCY) }));
-+
-+    // Below the hazard moves: dying while dutifully retargeting is a poor trade.
-+    triggers.push_back(new TriggerNode("aq40 cthun wrong target", {
-+        NextAction("aq40 cthun focus target", ACTION_EMERGENCY + 1) }));
-+
-+    // FIXED spots, spaced >= 12y by construction: everyone returns to their own spot whenever off it
-+    // (melee stage off the puller's lane until its 4th beam has landed). No disperse.
-+    triggers.push_back(new TriggerNode("aq40 cthun not formed", {
-+        NextAction("aq40 cthun form up", ACTION_RAID + 3) }));
-+
-+    // ---- Huhuran ----
-+    // Spec docs/superpowers/specs/2026-10-20-playerbot-aq40-huhuran-design.md (overlay repo), §4.2-4.3.
-+
-+    triggers.push_back(new TriggerNode("aq40 huhuran not in combat", {
-+        NextAction("aq40 huhuran erase trackers", ACTION_EMERGENCY + 11) }));
-+
-+    // The MT's drag onto P: close, take her, back her toward T while she is on it and not parked.
-+    triggers.push_back(new TriggerNode("aq40 huhuran mt has work", {
-+        NextAction("aq40 huhuran park boss", ACTION_RAID + 4) }));
-+
-+    // Stock off-tanks idle while she is on the MT (FindTargetForTankStrategy); she is taunt-immune, so
-+    // backup threat must be built by attacking. Rev 2 (spec §7.2 #3): also walks each off-tank to its melee
-+    // spot beside the MT, so an MT death leaves her turning to a body where the MT stood.
-+    triggers.push_back(new TriggerNode("aq40 huhuran off tank idle", {
-+        NextAction("aq40 huhuran off tank engage", ACTION_RAID + 3) }));
-+
-+    // Ring spots, latched at engage (rev 4, spec §9.2): ranged and healers form the rings while the MT drags.
-+    triggers.push_back(new TriggerNode("aq40 huhuran off spot", {
-+        NextAction("aq40 huhuran hold spot", ACTION_RAID + 3) }));
-+
-+    // Rev 2 (spec §7.2 #2): the threat hard stop, at BWL's "bwl threat hold" relevance. The multiplier's
-+    // vetoes cannot stop an auto-attack or auto-shot that is already running. Healers are never active.
-+    triggers.push_back(new TriggerNode("aq40 huhuran threat hold", {
-+        NextAction("aq40 huhuran threat hold", ACTION_RAID + 1) }));
-+
-+    // Rev 2 (spec §7.2 #4): Berserk tank healers. BWL's tank-only priest heal sits at ACTION_RAID + 1, which
-+    // is above every stock heal (ACTION_CRITICAL_HEAL 30 and its +N rows); below the hold-spot row so a
-+    // displaced tank healer walks back first. Healers are never active on the threat hold, so the two
-+    // rows never compete.
-+    triggers.push_back(new TriggerNode("aq40 huhuran tank heal", {
-+        NextAction("aq40 huhuran tank heal", ACTION_RAID + 1) }));
-+
-+    // Rev 3 (spec §8.2 #2): the MT's Berserk defensive outranks the park/threat rows (and its own rotation):
-+    // pull 2's MT died within ~5 s of Berserk. Off-GCD or instant, so it costs the tank rotation one tick.
-+    triggers.push_back(new TriggerNode("aq40 huhuran mt berserk defensive", {
-+        NextAction("aq40 huhuran mt berserk defensive", ACTION_EMERGENCY) }));
-+
-+    LOG_DEBUG("playerbots", "[Aq40Cthun] strategy loaded: cthun={} eye={} exitAT={} acidExit={}",
-+              TempleOfAhnQirajHelpers::AQT_DATA_CTHUN,
-+              TempleOfAhnQirajHelpers::AQT_DATA_EYE_OF_CTHUN,
-+              TempleOfAhnQirajHelpers::AT_CTHUN_STOMACH_EXIT,
-+              TempleOfAhnQirajHelpers::CTHUN_ACID_EXIT_STACKS);
-+
-+    LOG_DEBUG("playerbots",
-+              "[Aq40Twins] strategy loaded: twins={} veklor={} veknilash={} A=({:.1f},{:.1f}) B=({:.1f},{:.1f}) "
-+              "sep={:.1f}",
-+              TempleOfAhnQirajHelpers::AQT_DATA_TWIN_EMPERORS,
-+              TempleOfAhnQirajHelpers::AQT_DATA_VEKLOR,
-+              TempleOfAhnQirajHelpers::AQT_DATA_VEKNILASH,
-+              TempleOfAhnQirajHelpers::TWINS_STATIONS[0].station.GetPositionX(),
-+              TempleOfAhnQirajHelpers::TWINS_STATIONS[0].station.GetPositionY(),
-+              TempleOfAhnQirajHelpers::TWINS_STATIONS[1].station.GetPositionX(),
-+              TempleOfAhnQirajHelpers::TWINS_STATIONS[1].station.GetPositionY(),
-+              TempleOfAhnQirajHelpers::TWINS_STATIONS[0].station.GetExactDist2d(
-+                  TempleOfAhnQirajHelpers::TWINS_STATIONS[1].station));
-+    if constexpr (TempleOfAhnQirajHelpers::TWINS_STATIONS_PROVISIONAL)
-+        LOG_WARN("playerbots", "[Aq40Twins] stations A/B are PROVISIONAL (unprobed placeholder geometry): the Twin "
-+                               "Emperors strategy is INERT until they are authored with tools/aq40-twins-stations.py");
-+
-+    LOG_DEBUG("playerbots", "[Aq40Huhuran] strategy loaded: huhuran={} npc={} park=({:.1f},{:.1f})",
-+              TempleOfAhnQirajHelpers::AQT_DATA_HUHURAN,
-+              TempleOfAhnQirajHelpers::NPC_HUHURAN,
-+              TempleOfAhnQirajHelpers::HUHURAN_PARK.GetPositionX(),
-+              TempleOfAhnQirajHelpers::HUHURAN_PARK.GetPositionY());
-+    if constexpr (TempleOfAhnQirajHelpers::HUHURAN_STATIONS_PROVISIONAL)
-+        LOG_WARN("playerbots", "[Aq40Huhuran] park/MT stations are PROVISIONAL (patrol centroid): the Huhuran "
-+                               "strategy is INERT (only the Wyvern Sting dispel rule runs) until they are authored "
-+                               "with tools/aq40-huhuran-stations.py");
-+}
-+
-+void RaidAq40Strategy::InitMultipliers(std::vector<Multiplier*>& multipliers)
-+{
-+    // ALL THREE ship together. Shipping the target-hold veto later cost the first attempt four revisions, and the
-+    // threat multiplier is what enforces hold-fire (ruling R8).
-+    multipliers.push_back(new TwinEmperorsMovementMultiplier(botAI));
-+    multipliers.push_back(new TwinEmperorsTargetHoldMultiplier(botAI));
-+    multipliers.push_back(new TwinEmperorsThreatMultiplier(botAI));
-+    multipliers.push_back(new Aq40CthunMovementMultiplier(botAI));
-+    multipliers.push_back(new Aq40CthunTargetHoldMultiplier(botAI));
-+    multipliers.push_back(new Aq40CthunCastSafetyMultiplier(botAI));
-+    // ---- Huhuran ----
-+    multipliers.push_back(new Aq40HuhuranMovementMultiplier(botAI));
-+    multipliers.push_back(new Aq40HuhuranTargetHoldMultiplier(botAI));
-+    multipliers.push_back(new Aq40HuhuranTauntMultiplier(botAI));
-+    multipliers.push_back(new Aq40HuhuranThreatMultiplier(botAI));
-+    multipliers.push_back(new Aq40HuhuranCooldownHoldMultiplier(botAI));
-+}
-diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Strategy.h b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Strategy.h
-new file mode 100644
-index 0000000..259c868
---- /dev/null
-+++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Strategy.h
-@@ -0,0 +1,21 @@
-+/*
-+ * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
-+ * information; released under GNU GPL v2 license, redistribute/modify under version 2 of the License,
-+ * or (at your option) any later version.
-+ */
-+
-+#ifndef PLAYERBOTS_AQ40STRATEGY_H
-+#define PLAYERBOTS_AQ40STRATEGY_H
-+
-+#include "Strategy.h"
-+
-+class RaidAq40Strategy : public Strategy
-+{
-+public:
-+    RaidAq40Strategy(PlayerbotAI* botAI) : Strategy(botAI) {}
-+    std::string const getName() override { return "aq40"; }
-+    void InitTriggers(std::vector<TriggerNode*>& triggers) override;
-+    void InitMultipliers(std::vector<Multiplier*>& multipliers) override;
-+};
-+
-+#endif
-diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40TriggerContext.h b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40TriggerContext.h
-new file mode 100644
-index 0000000..b4f5163
---- /dev/null
-+++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40TriggerContext.h
++++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayTriggerContext.h
 @@ -0,0 +1,89 @@
 +/*
 + * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
@@ -8722,51 +8809,51 @@ index 0000000..b4f5163
 + * or (at your option) any later version.
 + */
 +
-+#ifndef PLAYERBOTS_AQ40TRIGGERCONTEXT_H
-+#define PLAYERBOTS_AQ40TRIGGERCONTEXT_H
++#ifndef PLAYERBOTS_AQ40OVERLAYTRIGGERCONTEXT_H
++#define PLAYERBOTS_AQ40OVERLAYTRIGGERCONTEXT_H
 +
-+#include "Aq40Triggers.h"
++#include "Aq40OverlayTriggers.h"
 +#include "ChatCommandTrigger.h"
 +#include "NamedObjectContext.h"
 +
-+class RaidAq40TriggerContext : public NamedObjectContext<Trigger>
++class RaidAq40OverlayTriggerContext : public NamedObjectContext<Trigger>
 +{
 +public:
-+    RaidAq40TriggerContext()
++    RaidAq40OverlayTriggerContext()
 +    {
-+        creators["aq40 twins not in combat"] = &RaidAq40TriggerContext::not_in_combat;
-+        creators["aq40 twins in explode radius"] = &RaidAq40TriggerContext::in_explode_radius;
-+        creators["aq40 twins in blizzard"] = &RaidAq40TriggerContext::in_blizzard;
-+        creators["aq40 twins in burst range"] = &RaidAq40TriggerContext::in_burst_range;
-+        creators["aq40 twins wrong target"] = &RaidAq40TriggerContext::wrong_target;
-+        creators["aq40 twins in landing zone"] = &RaidAq40TriggerContext::in_landing_zone;
-+        creators["aq40 twins wrong victim"] = &RaidAq40TriggerContext::wrong_victim;
-+        creators["aq40 twins boss off station"] = &RaidAq40TriggerContext::boss_off_station;
-+        creators["aq40 twins off spot"] = &RaidAq40TriggerContext::off_spot;
-+        creators["aq40 twins warlock tank due"] = &RaidAq40TriggerContext::warlock_tank_due;
-+        creators["aq40 twins threat hold"] = &RaidAq40TriggerContext::twins_threat_hold;
-+        creators["aq40 twins pet on wrong twin"] = &RaidAq40TriggerContext::pet_on_wrong_twin;
-+        creators["aq40 twins form up"] = &RaidAq40TriggerContext::twins_form_up;
++        creators["aq40 twins not in combat"] = &RaidAq40OverlayTriggerContext::not_in_combat;
++        creators["aq40 twins in explode radius"] = &RaidAq40OverlayTriggerContext::in_explode_radius;
++        creators["aq40 twins in blizzard"] = &RaidAq40OverlayTriggerContext::in_blizzard;
++        creators["aq40 twins in burst range"] = &RaidAq40OverlayTriggerContext::in_burst_range;
++        creators["aq40 twins wrong target"] = &RaidAq40OverlayTriggerContext::wrong_target;
++        creators["aq40 twins in landing zone"] = &RaidAq40OverlayTriggerContext::in_landing_zone;
++        creators["aq40 twins wrong victim"] = &RaidAq40OverlayTriggerContext::wrong_victim;
++        creators["aq40 twins boss off station"] = &RaidAq40OverlayTriggerContext::boss_off_station;
++        creators["aq40 twins off spot"] = &RaidAq40OverlayTriggerContext::off_spot;
++        creators["aq40 twins warlock tank due"] = &RaidAq40OverlayTriggerContext::warlock_tank_due;
++        creators["aq40 twins threat hold"] = &RaidAq40OverlayTriggerContext::twins_threat_hold;
++        creators["aq40 twins pet on wrong twin"] = &RaidAq40OverlayTriggerContext::pet_on_wrong_twin;
++        creators["aq40 twins form up"] = &RaidAq40OverlayTriggerContext::twins_form_up;
 +        // Spec §5.5: the owner's chat command, named exactly "twins pull" (plain "pull" is a stock command).
-+        creators["twins pull"] = &RaidAq40TriggerContext::twins_pull;
-+        creators["aq40 twins tank heal"] = &RaidAq40TriggerContext::twins_tank_heal;
-+        creators["aq40 cthun not in combat"] = &RaidAq40TriggerContext::cthun_not_in_combat;
-+        creators["aq40 cthun in stomach"] = &RaidAq40TriggerContext::cthun_in_stomach;
-+        creators["aq40 cthun mounted in place"] = &RaidAq40TriggerContext::cthun_mounted_in_place;
-+        creators["aq40 cthun stomach airborne"] = &RaidAq40TriggerContext::cthun_stomach_airborne;
-+        creators["aq40 cthun stomach far from tentacle"] = &RaidAq40TriggerContext::cthun_stomach_far;
-+        creators["aq40 cthun in glare path"] = &RaidAq40TriggerContext::cthun_in_glare_path;
-+        creators["aq40 cthun near beam target"] = &RaidAq40TriggerContext::cthun_near_beam_target;
-+        creators["aq40 cthun opening puller"] = &RaidAq40TriggerContext::cthun_opening_puller;
-+        creators["aq40 cthun wrong target"] = &RaidAq40TriggerContext::cthun_wrong_target;
-+        creators["aq40 cthun not formed"] = &RaidAq40TriggerContext::cthun_not_formed;
-+        creators["aq40 huhuran not in combat"] = &RaidAq40TriggerContext::huhuran_not_in_combat;
-+        creators["aq40 huhuran mt has work"] = &RaidAq40TriggerContext::huhuran_mt_has_work;
-+        creators["aq40 huhuran off tank idle"] = &RaidAq40TriggerContext::huhuran_off_tank_idle;
-+        creators["aq40 huhuran off spot"] = &RaidAq40TriggerContext::huhuran_off_spot;
-+        creators["aq40 huhuran threat hold"] = &RaidAq40TriggerContext::huhuran_threat_hold;
-+        creators["aq40 huhuran tank heal"] = &RaidAq40TriggerContext::huhuran_tank_heal;
-+        creators["aq40 huhuran mt berserk defensive"] = &RaidAq40TriggerContext::huhuran_mt_berserk_defensive;
++        creators["twins pull"] = &RaidAq40OverlayTriggerContext::twins_pull;
++        creators["aq40 twins tank heal"] = &RaidAq40OverlayTriggerContext::twins_tank_heal;
++        creators["aq40 cthun not in combat"] = &RaidAq40OverlayTriggerContext::cthun_not_in_combat;
++        creators["aq40 cthun in stomach"] = &RaidAq40OverlayTriggerContext::cthun_in_stomach;
++        creators["aq40 cthun mounted in place"] = &RaidAq40OverlayTriggerContext::cthun_mounted_in_place;
++        creators["aq40 cthun stomach airborne"] = &RaidAq40OverlayTriggerContext::cthun_stomach_airborne;
++        creators["aq40 cthun stomach far from tentacle"] = &RaidAq40OverlayTriggerContext::cthun_stomach_far;
++        creators["aq40 cthun in glare path"] = &RaidAq40OverlayTriggerContext::cthun_in_glare_path;
++        creators["aq40 cthun near beam target"] = &RaidAq40OverlayTriggerContext::cthun_near_beam_target;
++        creators["aq40 cthun opening puller"] = &RaidAq40OverlayTriggerContext::cthun_opening_puller;
++        creators["aq40 cthun wrong target"] = &RaidAq40OverlayTriggerContext::cthun_wrong_target;
++        creators["aq40 cthun not formed"] = &RaidAq40OverlayTriggerContext::cthun_not_formed;
++        creators["aq40 huhuran not in combat"] = &RaidAq40OverlayTriggerContext::huhuran_not_in_combat;
++        creators["aq40 huhuran mt has work"] = &RaidAq40OverlayTriggerContext::huhuran_mt_has_work;
++        creators["aq40 huhuran off tank idle"] = &RaidAq40OverlayTriggerContext::huhuran_off_tank_idle;
++        creators["aq40 huhuran off spot"] = &RaidAq40OverlayTriggerContext::huhuran_off_spot;
++        creators["aq40 huhuran threat hold"] = &RaidAq40OverlayTriggerContext::huhuran_threat_hold;
++        creators["aq40 huhuran tank heal"] = &RaidAq40OverlayTriggerContext::huhuran_tank_heal;
++        creators["aq40 huhuran mt berserk defensive"] = &RaidAq40OverlayTriggerContext::huhuran_mt_berserk_defensive;
 +    }
 +
 +private:
@@ -8805,11 +8892,11 @@ index 0000000..b4f5163
 +};
 +
 +#endif
-diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Triggers.h b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Triggers.h
+diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayTriggers.h b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayTriggers.h
 new file mode 100644
-index 0000000..d3d9f74
+index 0000000..95ca01e
 --- /dev/null
-+++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Triggers.h
++++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayTriggers.h
 @@ -0,0 +1,264 @@
 +/*
 + * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
@@ -8817,8 +8904,8 @@ index 0000000..d3d9f74
 + * or (at your option) any later version.
 + */
 +
-+#ifndef PLAYERBOTS_AQ40TRIGGERS_H
-+#define PLAYERBOTS_AQ40TRIGGERS_H
++#ifndef PLAYERBOTS_AQ40OVERLAYTRIGGERS_H
++#define PLAYERBOTS_AQ40OVERLAYTRIGGERS_H
 +
 +#include "Trigger.h"
 +
@@ -9075,11 +9162,11 @@ index 0000000..d3d9f74
 +};
 +
 +#endif
-diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Triggers_Cthun.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Triggers_Cthun.cpp
+diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayTriggers_Cthun.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayTriggers_Cthun.cpp
 new file mode 100644
-index 0000000..9d08139
+index 0000000..95f5072
 --- /dev/null
-+++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Triggers_Cthun.cpp
++++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayTriggers_Cthun.cpp
 @@ -0,0 +1,44 @@
 +/*
 + * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
@@ -9087,10 +9174,10 @@ index 0000000..9d08139
 + * or (at your option) any later version.
 + */
 +
-+#include "Aq40Triggers.h"
++#include "Aq40OverlayTriggers.h"
 +
-+#include "Aq40CthunHelpers.h"
-+#include "Aq40Helpers.h"
++#include "Aq40OverlayCthunHelpers.h"
++#include "Aq40OverlayHelpers.h"
 +#include "Playerbots.h"
 +
 +using namespace TempleOfAhnQirajHelpers;
@@ -9125,11 +9212,11 @@ index 0000000..9d08139
 +bool Aq40CthunWrongTargetTrigger::IsActive() { return CthunShouldRetarget(bot, botAI); }
 +
 +bool Aq40CthunNotFormedTrigger::IsActive() { return CthunShouldFormUp(bot, botAI); }
-diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Triggers_Huhuran.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Triggers_Huhuran.cpp
+diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayTriggers_Huhuran.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayTriggers_Huhuran.cpp
 new file mode 100644
-index 0000000..e5ded8b
+index 0000000..79c18b8
 --- /dev/null
-+++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Triggers_Huhuran.cpp
++++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayTriggers_Huhuran.cpp
 @@ -0,0 +1,124 @@
 +/*
 + * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
@@ -9140,9 +9227,9 @@ index 0000000..e5ded8b
 +// Princess Huhuran triggers (overlay patch 0016). Spec:
 +// docs/superpowers/specs/2026-10-20-playerbot-aq40-huhuran-design.md (overlay repo), §4.2-4.3.
 +
-+#include "Aq40Triggers.h"
++#include "Aq40OverlayTriggers.h"
 +
-+#include "Aq40Helpers.h"
++#include "Aq40OverlayHelpers.h"
 +#include "Playerbots.h"
 +
 +using namespace TempleOfAhnQirajHelpers;
@@ -9255,11 +9342,11 @@ index 0000000..e5ded8b
 +    char const* spell = nullptr;
 +    return GetHuhuranMtDefensive(bot, botAI, view, spell) != HuhuranMtDefensive::None;
 +}
-diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Triggers_Twins.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Triggers_Twins.cpp
+diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayTriggers_Twins.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayTriggers_Twins.cpp
 new file mode 100644
-index 0000000..026e988
+index 0000000..5848433
 --- /dev/null
-+++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Triggers_Twins.cpp
++++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40OverlayTriggers_Twins.cpp
 @@ -0,0 +1,87 @@
 +/*
 + * This file is part of the mod-playerbots module for AzerothCore. See AUTHORS file for Copyright
@@ -9272,9 +9359,9 @@ index 0000000..026e988
 +// in Aq40Helpers.cpp; these only adapt them. All are false while there is no Twins view (inert while the stations
 +// are provisional), except the kept hazard / housekeeping / pet triggers, which never needed it.
 +
-+#include "Aq40Triggers.h"
++#include "Aq40OverlayTriggers.h"
 +
-+#include "Aq40Helpers.h"
++#include "Aq40OverlayHelpers.h"
 +#include "Playerbots.h"
 +
 +using namespace TempleOfAhnQirajHelpers;
@@ -9348,6 +9435,46 @@ index 0000000..026e988
 +    Position spot;
 +    return GetTwinsStagingSpot(bot, spot);
 +}
+diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Strategy.cpp b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Strategy.cpp
+index 4492223..1c54d2a 100644
+--- a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Strategy.cpp
++++ b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40Strategy.cpp
+@@ -7,6 +7,7 @@
+ #include "Aq40Strategy.h"
+ #include "Aq40Helpers.h"
+ #include "Aq40Multipliers.h"
++#include "Aq40Overlay.h"
+ #include "EncounterHelpers.h"
+ #include "Playerbots.h"
+ #include "Timer.h"
+@@ -211,6 +212,9 @@ void RaidAq40Strategy::InitTriggers(std::vector<TriggerNode*>& triggers)
+                                        {NextAction("c'thun healers damage flesh tentacles", ACTION_RAID + 2)}));
+     triggers.push_back(new TriggerNode("c'thun should assign dps priority",
+                                        {NextAction("c'thun assign dps priority", ACTION_RAID + 1)}));
++
++    // Overlay patch 0016: our Twin Emperors, Princess Huhuran and C'Thun.
++    Aq40Overlay::InitTriggers(triggers);
+ }
+ 
+ void RaidAq40Strategy::InitMultipliers(std::vector<Multiplier*>& multipliers)
+@@ -262,13 +266,16 @@ void RaidAq40Strategy::InitMultipliers(std::vector<Multiplier*>& multipliers)
+     multipliers.push_back(new CthunStomachNoFloorHealsMultiplier(botAI));
+     multipliers.push_back(new CthunStomachHoldMovementMultiplier(botAI));
+     multipliers.push_back(new CthunMeleeBurnRangeMultiplier(botAI));
++
++    // Overlay patch 0016: our Twin Emperors, Princess Huhuran and C'Thun, plus the veto of upstream's for those.
++    Aq40Overlay::InitMultipliers(botAI, multipliers);
+ }
+ 
+ void RaidAq40Strategy::AppendTargetExclusions(GuidSet& exclusions, TargetValueExclusionType type)
+ {
+     Player* bot = botAI->GetBot();
+     if (type != TargetValueExclusionType::DpsTarget || !EncounterHelpers::IsEncounterInProgress(bot, AQ40_MAP_ID) ||
+-        !UsesAssignedTarget(bot))
++        !UsesAssignedTarget(bot) || Aq40Overlay::OwnsEncounter(bot))
+         return;
+     // Target selection can ask for exclusions several times per tick; reuse them within the tick.
+     uint32 const now = getMSTime();
 diff --git a/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40TwinsRules.h b/modules/mod-playerbots/src/Ai/Raid/Aq40/Aq40TwinsRules.h
 new file mode 100644
 index 0000000..a8fc58b
@@ -9962,106 +10089,59 @@ index 0000000..a8fc58b
 +}  // namespace Aq40TwinsRules
 +
 +#endif
-diff --git a/modules/mod-playerbots/src/Ai/Raid/RaidStrategyContext.h b/modules/mod-playerbots/src/Ai/Raid/RaidStrategyContext.h
-index a4ccba0..a370b4f 100644
---- a/modules/mod-playerbots/src/Ai/Raid/RaidStrategyContext.h
-+++ b/modules/mod-playerbots/src/Ai/Raid/RaidStrategyContext.h
-@@ -8,6 +8,7 @@
- #define PLAYERBOTS_RAIDSTRATEGYCONTEXT_H
- 
- #include "Aq20Strategy.h"
-+#include "Aq40Strategy.h"
- #include "BTStrategy.h"
- #include "BWLStrategy.h"
- #include "EoEStrategy.h"
-@@ -36,6 +37,7 @@ public:
-     RaidStrategyContext() : NamedObjectContext<Strategy>(false, true)
-     {
-         creators["aq20"] = &RaidStrategyContext::aq20;
-+        creators["aq40"] = &RaidStrategyContext::aq40;
-         creators["moltencore"] = &RaidStrategyContext::moltencore;
-         creators["bwl"] = &RaidStrategyContext::bwl;
-         creators["zulgurub"] = &RaidStrategyContext::zulgurub;
-@@ -60,6 +62,7 @@ public:
- 
- private:
-     static Strategy* aq20(PlayerbotAI* botAI) { return new RaidAq20Strategy(botAI); }
-+    static Strategy* aq40(PlayerbotAI* botAI) { return new RaidAq40Strategy(botAI); }
-     static Strategy* moltencore(PlayerbotAI* botAI) { return new RaidMcStrategy(botAI); }
-     static Strategy* bwl(PlayerbotAI* botAI) { return new RaidBwlStrategy(botAI); }
-     static Strategy* zulgurub(PlayerbotAI* botAI) { return new RaidZulGurubStrategy(botAI); }
 diff --git a/modules/mod-playerbots/src/Bot/Engine/BuildSharedActionContexts.cpp b/modules/mod-playerbots/src/Bot/Engine/BuildSharedActionContexts.cpp
-index 4da4c52..c844cc1 100644
+index 6b91280..9fd38e2 100644
 --- a/modules/mod-playerbots/src/Bot/Engine/BuildSharedActionContexts.cpp
 +++ b/modules/mod-playerbots/src/Bot/Engine/BuildSharedActionContexts.cpp
-@@ -7,6 +7,7 @@
- #include "ActionContext.h"
+@@ -8,6 +8,7 @@
  #include "AiObjectContext.h"
  #include "Aq20ActionContext.h"
-+#include "Aq40ActionContext.h"
+ #include "Aq40ActionContext.h"
++#include "Aq40OverlayActionContext.h"
  #include "BTActionContext.h"
  #include "BWLActionContext.h"
  #include "ChatActionContext.h"
-@@ -38,6 +39,7 @@ void AiObjectContext::BuildSharedActionContexts(
-     actionContexts.Add(new ChatActionContext());
+@@ -41,6 +42,7 @@ void AiObjectContext::BuildSharedActionContexts(
      actionContexts.Add(new WorldPacketActionContext());
      actionContexts.Add(new RaidAq20ActionContext());
-+    actionContexts.Add(new RaidAq40ActionContext());
+     actionContexts.Add(new RaidAq40ActionContext());
++    actionContexts.Add(new RaidAq40OverlayActionContext());
      actionContexts.Add(new RaidMcActionContext());
      actionContexts.Add(new RaidBwlActionContext());
      actionContexts.Add(new RaidKarazhanActionContext());
 diff --git a/modules/mod-playerbots/src/Bot/Engine/BuildSharedTriggerContexts.cpp b/modules/mod-playerbots/src/Bot/Engine/BuildSharedTriggerContexts.cpp
-index 03a40ae..f129cfd 100644
+index 5038d29..642ce5f 100644
 --- a/modules/mod-playerbots/src/Bot/Engine/BuildSharedTriggerContexts.cpp
 +++ b/modules/mod-playerbots/src/Bot/Engine/BuildSharedTriggerContexts.cpp
-@@ -6,6 +6,7 @@
- 
+@@ -7,6 +7,7 @@
  #include "AiObjectContext.h"
  #include "Aq20TriggerContext.h"
-+#include "Aq40TriggerContext.h"
+ #include "Aq40TriggerContext.h"
++#include "Aq40OverlayTriggerContext.h"
  #include "BTTriggerContext.h"
  #include "BWLTriggerContext.h"
  #include "ChatTriggerContext.h"
-@@ -38,6 +39,7 @@ void AiObjectContext::BuildSharedTriggerContexts(
-     triggerContexts.Add(new ChatTriggerContext());
+@@ -41,6 +42,7 @@ void AiObjectContext::BuildSharedTriggerContexts(
      triggerContexts.Add(new WorldPacketTriggerContext());
      triggerContexts.Add(new RaidAq20TriggerContext());
-+    triggerContexts.Add(new RaidAq40TriggerContext());
+     triggerContexts.Add(new RaidAq40TriggerContext());
++    triggerContexts.Add(new RaidAq40OverlayTriggerContext());
      triggerContexts.Add(new RaidMcTriggerContext());
      triggerContexts.Add(new RaidBwlTriggerContext());
      triggerContexts.Add(new RaidKarazhanTriggerContext());
 diff --git a/modules/mod-playerbots/src/Bot/PlayerbotAI.cpp b/modules/mod-playerbots/src/Bot/PlayerbotAI.cpp
-index a78c024..6d6f5c5 100644
+index e505fe2..be46320 100644
 --- a/modules/mod-playerbots/src/Bot/PlayerbotAI.cpp
 +++ b/modules/mod-playerbots/src/Bot/PlayerbotAI.cpp
 @@ -6,6 +6,7 @@
  
  #include "PlayerbotAI.h"
  #include "AiFactory.h"
-+#include "Aq40Helpers.h"
++#include "Aq40OverlayHelpers.h"
  #include "Battlefield.h"
  #include "BattlefieldMgr.h"
  #include "BudgetValues.h"
-@@ -1753,7 +1754,7 @@ void PlayerbotAI::ApplyInstanceStrategies(uint32 mapId, bool tellMaster)
- {
-     static const std::vector<std::string> allInstanceStrategies =
-     {
--        "aq20", "blacktemple", "bwl", "gruulslair", "hyjal", "icc", "karazhan", "magtheridon",
-+        "aq20", "aq40", "blacktemple", "bwl", "gruulslair", "hyjal", "icc", "karazhan", "magtheridon",
-         "moltencore", "naxx", "onyxia", "rs", "ssc", "sunwell", "tbc-ac", "tbc-mech", "tbc-mgt",
-         "tbc-ramp", "tbc-seth", "tbc-ub", "tempestkeep", "ulduar", "voa", "wotlk-an", "wotlk-cos",
-         "wotlk-dtk", "wotlk-eoe", "wotlk-fos", "wotlk-gd", "wotlk-hol", "wotlk-hos", "wotlk-nex",
-@@ -1785,6 +1786,9 @@ void PlayerbotAI::ApplyInstanceStrategies(uint32 mapId, bool tellMaster)
-         case 509:
-             strategyName = "aq20";  // Ruins of Ahn'Qiraj
-             break;
-+        case 531:
-+            strategyName = "aq40";  // Temple of Ahn'Qiraj
-+            break;
-         case 532:
-             strategyName = "karazhan";  // Karazhan
-             break;
-@@ -4523,6 +4527,11 @@ bool PlayerbotAI::HasAuraToDispel(Unit* target, uint32 dispelType)
+@@ -4566,6 +4567,11 @@ bool PlayerbotAI::HasAuraToDispel(Unit* target, uint32 dispelType)
          if (!spellInfo)
              continue;
  

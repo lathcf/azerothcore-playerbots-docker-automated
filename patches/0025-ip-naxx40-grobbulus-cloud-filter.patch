@@ -1,0 +1,38 @@
+diff --git a/modules/mod-individual-progression/src/naxx40Scripts/custom_spells_40.cpp b/modules/mod-individual-progression/src/naxx40Scripts/custom_spells_40.cpp
+index 1d187bb..62297d9 100644
+--- a/modules/mod-individual-progression/src/naxx40Scripts/custom_spells_40.cpp
++++ b/modules/mod-individual-progression/src/naxx40Scripts/custom_spells_40.cpp
+@@ -89,10 +89,25 @@ class spell_gen_consumption : public SpellScript
+ 
+ // 28241 - Poison Cloud
+ // poison damage by Poison Cloud ~3k to ~1k
++// this binding replaces the core's spell_grobbulus_poison, so it also carries that script's in-cloud target filter
++// (patch 0025, 2026-11-02)
+ class spell_grobbulus_poison_cloud_poison_damage_40 : public SpellScript
+ {
+     PrepareSpellScript(spell_grobbulus_poison_cloud_poison_damage_40);
+ 
++    void FilterTargets(std::list<WorldObject*>& targets)
++    {
++        Unit* caster = GetCaster();
++        if (!caster)
++        {
++            return;
++        }
++        targets.remove_if([caster](WorldObject* target) -> bool
++        {
++            return !caster->IsWithinDist3d(target, 0.0f);
++        });
++    }
++
+     void HandleDamageCalc(SpellEffIndex /*effIndex*/)
+     {
+         Unit* caster = GetCaster();
+@@ -105,6 +120,7 @@ class spell_grobbulus_poison_cloud_poison_damage_40 : public SpellScript
+ 
+     void Register() override
+     {
++        OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(spell_grobbulus_poison_cloud_poison_damage_40::FilterTargets, EFFECT_0, TARGET_UNIT_SRC_AREA_ENEMY);
+         OnEffectLaunchTarget += SpellEffectFn(spell_grobbulus_poison_cloud_poison_damage_40::HandleDamageCalc, EFFECT_0, SPELL_EFFECT_SCHOOL_DAMAGE);
+     }
+ };

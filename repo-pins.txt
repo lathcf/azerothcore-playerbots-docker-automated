@@ -11,8 +11,12 @@
 #     mod-aoe-loot, ...   = any other module under azerothcore-wotlk/modules/
 #
 # --- ACTIVE PINS ---
-# Every repo our tracked patches (patches/0001-0024, plus mod-era-talents' own) modify is pinned so an upstream push can
-# never break an update. Bumped 2026-11-13 (from core 7f12e89e / mpb 7bae1b5 / IP 0180b91 / bridge 1da0598 — 594 / 139 / 8 / 33
+# Every repo our tracked patches (patches/0001-0025, plus mod-era-talents' own) modify is pinned so an upstream push can
+# never break an update. Bumped 2026-12-22 (from core 32fd3472 / mpb ecc4a53 / IP e179555 / bridge 9f0e8ba — 544 / 52 / 3 /
+# 14 non-merge commits): core 4a0701f4 replaced the Player/Unit cooldown API with SpellHistory (era-talents and our
+# 0004/0005/0022 ported); core 6b2f84d0 renumbered the AQ40 boss ids; upstream mpb shipped its own Sunwell (0014 RETIRED)
+# and AQ40 strategies (0016 now a hybrid: ours for Twins/Huhuran/C'Thun, upstream's for the rest); upstream #3094
+# absorbed 0021 (RETIRED); 0012/0020/0022 regenerated for context churn. Dev-box build + boot clean. Previous bump 2026-11-13 (from core 7f12e89e / mpb 7bae1b5 / IP 0180b91 / bridge 1da0598 — 594 / 139 / 8 / 33
 # non-merge commits): every patch re-ported and verified in setup.sh order, 0011 retired (absorbed upstream), dev-box
 # boot + 500-bot soak clean. mod-playerbots renamed its config keys AiPlayerbot.* -> Playerbots.* (setup.sh/update.sh
 # migrate playerbots.conf in place). Previous bump 2026-09-25 (from core 413bea61 / mpb b949b50 / IP 977e200 /
@@ -25,15 +29,15 @@
 # retired 0002 and dropped mod-player-bot-level-brackets — see git history of this file.
 # To take upstream later: comment out the pin(s), run ./update.sh, regenerate any patch that
 # aborts, test, then re-pin at new tips.
-azerothcore-wotlk 32fd3472aa74961c91cb9bc942ee3e0a44b36779
-mod-playerbots ecc4a537a3b43056e412fae63fb4a4271849b472
-mod-individual-progression e1795553d381e561ab5f37585566c22e23cdff73
+azerothcore-wotlk 020e207d73eb66a1b69abce654df262aba905259
+mod-playerbots 43b4ac6485330712854280fb476ba8fbf5188350
+mod-individual-progression 0ee7ac71e14a82fcbbe1893f49c837dc63f2413e
 # mod-multibot-bridge: its old pin (5e5ff75) only existed because the bridge's Self-Bot code needed
 # IsSelfBot(), which mod-playerbots ba46fcd lacked; b949b50 defines it, so the bridge now rides its
 # tip. Upstream REWROTE the bridge's main as an orphan history (no shared ancestry with 5e5ff75) —
 # patch 0022 was re-verified against it. Pinned like the others so an update can't outrun 0022.
-mod-multibot-bridge 9f0e8ba767c65f7959a615f70e61ec0980266780
+mod-multibot-bridge e5d7048b10023e21f8c2a1526d5602c4d9793be5
 # era talents module (own repo: https://github.com/lathcf/azerothcore-mod-era-talents). The sha is a commit on the PUBLIC
 # GitHub history (an orphan branch; the private Gitea history has different shas) — production clones from
 # GitHub, so a private sha would never fetch. Bump after each public sync, after verifying a build.
-mod-era-talents ac91dcb8903c5a998450214ceeeded58d7e80f07
+mod-era-talents 0e8e0b61a95e58e04ab2f717893242f5054ffc52
